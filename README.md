@@ -9,7 +9,7 @@ SSAI is a native Windows tray app written in Rust. The **857.5 KiB** portable ex
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
 <p align="center">
-  <img src="docs/selection.png" width="620" alt="Selecting the equation 5x + 7 = 32 and choosing Solve from the toolbar">
+  <img src="docs/ssai-readme.gif" width="896" alt="SSAI demo showing how to configure settings, select questions, and use Solve, Explain, and Read text">
 </p>
 
 ## Get started
