@@ -1,0 +1,2117 @@
+//! The UI thread sleeps in GetMessage. Native callbacks are reentrant; the
+//! thread-local borrow ends before default processing or window dragging.
+#[cfg(test)]
+mod benchmark;
+mod scroll;
+
+use crate::{
+    ai::{self, Action, Event, Job, ACTIONS},
+    capture::{self, Crop, Screen},
+    paint::*,
+    panel::{Button, Panel, KEY_FIELD, MIN_ANSWER, PANEL, TITLE_HEIGHT},
+    settings::{self, Provider, Settings, Shortcut, LANGUAGES},
+};
+use std::{
+    cell::RefCell,
+    ptr::{null, null_mut},
+    sync::Arc,
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::{
+            Dwm::*,
+            Gdi::*,
+            GdiPlus::{GdiplusShutdown, GdiplusStartup, GdiplusStartupInput},
+        },
+        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+
+pub const REPLY: u32 = WM_APP + 1;
+const TRAY: u32 = WM_APP + 2;
+const SHOW_SETTINGS: u32 = WM_APP + 3;
+const CAPTURE: u32 = WM_APP + 4;
+const CLASS: *const u16 = w!("SSAI.Panel.1");
+const TITLE: *const u16 = w!("SSAI");
+const KEY_CONFLICT: &str = "Shortcut unavailable. Choose another combination.";
+thread_local! {
+    static APP:RefCell<Option<App>>=const { RefCell::new(None) };
+}
+
+struct App {
+    panel: HWND,
+    overlay: HWND,
+    key: HWND,
+    text: HWND,
+    scroll: scroll::Scrollbar,
+    icons: ShellIcons,
+    taskbar: u32,
+    fonts: Option<(u32, [Font; 2])>,
+    view: Panel,
+    settings: Settings,
+    registered: Option<i32>,
+    screen: Option<Screen>,
+    previous: bool,
+    menu_down: Option<usize>,
+    crop: Option<Arc<Crop>>,
+    job: Option<Job>,
+}
+
+fn state<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+fn alert(msg: &str) {
+    unsafe {
+        MessageBoxW(null_mut(), wide(msg).as_ptr(), TITLE, MB_ICONERROR | MB_OK);
+    }
+}
+
+pub fn run() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mutex = CreateMutexW(null(), 0, w!("Local\\SSAI.tray.1"));
+        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(CLASS, TITLE);
+            if !existing.is_null() {
+                SetForegroundWindow(existing);
+                PostMessageW(existing, SHOW_SETTINGS, 0, 0);
+            }
+            CloseHandle(mutex);
+            return;
+        }
+        let mut token = 0;
+        let startup = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        if GdiplusStartup(&mut token, &startup, null_mut()) != 0 {
+            alert("Could not start Windows graphics.");
+            return;
+        }
+        match App::create() {
+            Ok(app) => {
+                APP.with(|v| *v.borrow_mut() = Some(app));
+                state(|a| a.initialize());
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                        && state(|a| a.keyboard(msg.wParam as u16)).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                APP.with(|v| {
+                    v.borrow_mut().take();
+                });
+            }
+            Err(error) => alert(error),
+        }
+        GdiplusShutdown(token);
+        if !mutex.is_null() {
+            CloseHandle(mutex);
+        }
+    }
+}
+
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            let dc = wp as HDC;
+            let color = if msg == WM_CTLCOLOREDIT { INPUT } else { BG };
+            SetTextColor(dc, bgr(INK));
+            SetBkColor(dc, bgr(color));
+            SetDCBrushColor(dc, bgr(color));
+            return GetStockObject(DC_BRUSH) as _;
+        }
+        // Retain the system sizing loop, but let our client occupy the frame.
+        WM_NCCALCSIZE | WM_NCPAINT
+            if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0 =>
+        {
+            return 0
+        }
+        // DefWindowProc can paint a thick system frame directly on activation
+        // even when WM_NCPAINT is suppressed. -1 keeps activation semantics
+        // but leaves the non-client pixels to the application.
+        WM_NCACTIVATE if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0 => {
+            return DefWindowProcW(hwnd, msg, wp, -1);
+        }
+        // ShowWindow can ask for these bounds while the main state is
+        // borrowed. A borderless popup would otherwise cover the taskbar.
+        WM_GETMINMAXINFO if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX != 0 => {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as _,
+                ..Default::default()
+            };
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                let limits = &mut *(lp as *mut MINMAXINFO);
+                let work = info.rcWork;
+                limits.ptMaxPosition.x = work.left - info.rcMonitor.left;
+                limits.ptMaxPosition.y = work.top - info.rcMonitor.top;
+                limits.ptMaxSize.x = work.right - work.left;
+                limits.ptMaxSize.y = work.bottom - work.top;
+                let dpi = panel_dpi(
+                    GetDpiForWindow(hwnd),
+                    r(0, 0, limits.ptMaxSize.x, limits.ptMaxSize.y),
+                );
+                let min = MIN_ANSWER.scale(dpi);
+                limits.ptMinTrackSize = POINT { x: min.w, y: min.h };
+                return 0;
+            }
+        }
+        _ => {}
+    }
+    if let Some(Some(out)) = state(|a| a.message(hwnd, msg, wp, lp)) {
+        return out;
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+unsafe fn redraw(hwnd: HWND) {
+    InvalidateRect(hwnd, null(), 0);
+}
+unsafe fn field_text(hwnd: HWND) -> String {
+    let mut buf = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
+    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as _);
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+unsafe fn register(hwnd: HWND, id: i32, key: Shortcut) -> bool {
+    RegisterHotKey(hwnd, id, key.modifiers | MOD_NOREPEAT, key.key) != 0
+}
+unsafe fn mouse() -> POINT {
+    let mut p = POINT::default();
+    GetCursorPos(&mut p);
+    p
+}
+
+fn panel_dpi(dpi: u32, work: R) -> u32 {
+    dpi.min((work.w * 96 / PANEL.w).min(work.h * 96 / PANEL.h).max(72) as u32)
+}
+
+fn resize_hit(a: R, p: POINT, dpi: u32) -> Option<u32> {
+    if !a.has(p.x, p.y) {
+        return None;
+    }
+    let edge = px(6, dpi);
+    let corner = px(16, dpi);
+    let x = (p.x - a.x).min(a.right() - 1 - p.x);
+    let y = (p.y - a.y).min(a.bottom() - 1 - p.y);
+    let left = p.x < a.x + a.w / 2;
+    let top = p.y < a.y + a.h / 2;
+    if x < corner && y < corner && x.min(y) < px(10, dpi) {
+        Some(match (left, top) {
+            (true, true) => HTTOPLEFT,
+            (false, true) => HTTOPRIGHT,
+            (true, false) => HTBOTTOMLEFT,
+            (false, false) => HTBOTTOMRIGHT,
+        })
+    } else if x < edge {
+        Some(if left { HTLEFT } else { HTRIGHT })
+    } else if y < edge {
+        Some(if top { HTTOP } else { HTBOTTOM })
+    } else {
+        None
+    }
+}
+
+struct ShellIcons {
+    tray: HICON,
+    taskbar: HICON,
+    dpi: u32,
+}
+
+impl ShellIcons {
+    unsafe fn install(hwnd: HWND, dpi: u32) -> Option<Self> {
+        let instance = GetModuleHandleW(null());
+        let load = |size| {
+            LoadImageW(
+                instance,
+                1usize as _,
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        // The standard taskbar uses 24 logical pixels, the notification
+        // area uses the system small icon. Give each its own native bitmap.
+        let icons = Self {
+            tray: load(GetSystemMetrics(SM_CXSMICON)),
+            taskbar: load(px(24, dpi)),
+            dpi,
+        };
+        if icons.tray.is_null() || icons.taskbar.is_null() {
+            return None;
+        }
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as _, icons.taskbar as _);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as _, icons.tray as _);
+        Some(icons)
+    }
+}
+
+impl Drop for ShellIcons {
+    fn drop(&mut self) {
+        for icon in [self.tray, self.taskbar] {
+            if !icon.is_null() {
+                unsafe {
+                    DestroyIcon(icon);
+                }
+            }
+        }
+    }
+}
+
+impl App {
+    unsafe fn create() -> Result<Self, &'static str> {
+        let instance = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            style: CS_DROPSHADOW | CS_DBLCLKS,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hIcon: LoadIconW(instance, 1usize as _),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err("Could not register the SSAI window.");
+        }
+        let window = |exstyle, title, style| {
+            CreateWindowExW(
+                exstyle,
+                CLASS,
+                title,
+                style,
+                0,
+                0,
+                520,
+                485,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            )
+        };
+        let panel = window(
+            WS_EX_APPWINDOW,
+            TITLE,
+            WS_POPUP | WS_CLIPCHILDREN | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME,
+        );
+        let overlay = window(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("SSAI · Capture"),
+            WS_POPUP,
+        );
+        if panel.is_null() || overlay.is_null() {
+            return Err("Could not create the SSAI windows.");
+        }
+        // Windows 10 already gives these popups rectangular bounds.
+        // Opt out of the compositor's default rounding on Windows 11.
+        let corners = DWMWCP_DONOTROUND;
+        for hwnd in [panel, overlay] {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as _,
+                (&corners as *const i32).cast(),
+                size_of::<i32>() as _,
+            );
+        }
+        let edit = |style: i32, id: usize| {
+            CreateWindowExW(
+                0,
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_TABSTOP | style as u32,
+                0,
+                0,
+                1,
+                1,
+                panel,
+                id as _,
+                instance,
+                null(),
+            )
+        };
+        let key = edit(ES_PASSWORD | ES_AUTOHSCROLL, 10);
+        let text = edit(ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 11);
+        if key.is_null() || text.is_null() {
+            return Err("Could not create Windows text controls.");
+        }
+        let icons = ShellIcons::install(panel, GetDpiForWindow(panel))
+            .ok_or("Could not load the SSAI icons.")?;
+        SendMessageW(key, EM_SETLIMITTEXT, 512, 0);
+        SendMessageW(text, EM_SETLIMITTEXT, 1_048_576, 0);
+        if SetWindowSubclass(text, Some(scroll::edit_proc), 1, 0) == 0 {
+            return Err("Could not initialize text scrolling.");
+        }
+        let settings = Settings::load();
+        Ok(Self {
+            panel,
+            overlay,
+            key,
+            text,
+            scroll: scroll::Scrollbar::default(),
+            icons,
+            taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
+            fonts: None,
+            view: Panel::new(settings),
+            settings,
+            registered: None,
+            screen: None,
+            previous: false,
+            menu_down: None,
+            crop: None,
+            job: None,
+        })
+    }
+
+    unsafe fn initialize(&mut self) {
+        if register(self.panel, 1, self.settings.shortcut) {
+            self.registered = Some(1);
+        }
+        let tray = self.tray(NIM_ADD);
+        if self.registered.is_none()
+            || settings::key(self.settings.provider)
+                .unwrap_or_default()
+                .is_empty()
+            || !tray
+        {
+            self.show_settings();
+            if !tray {
+                self.view.error = "Tray unavailable. Reopen SSAI to show settings.".into();
+            }
+            redraw(self.panel);
+        }
+    }
+
+    unsafe fn tray(&self, op: u32) -> bool {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as _,
+            hWnd: self.panel,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: TRAY,
+            hIcon: self.icons.tray,
+            ..Default::default()
+        };
+        let label = if self.registered.is_some() {
+            self.settings.shortcut.label()
+        } else {
+            "Set shortcut".into()
+        };
+        let tip = wide(&format!("SSAI  ·  {label}"));
+        data.szTip[..tip.len()].copy_from_slice(&tip);
+        Shell_NotifyIconW(op, &data) != 0
+    }
+
+    unsafe fn tray_menu(&mut self) {
+        let menu = CreatePopupMenu();
+        let capture = wide(&format!("Capture area\t{}", self.settings.shortcut.label()));
+        AppendMenuW(menu, MF_STRING, 1, capture.as_ptr());
+        AppendMenuW(menu, MF_STRING, 2, w!("Settings"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, 3, w!("Quit SSAI"));
+        let p = mouse();
+        SetForegroundWindow(self.panel);
+        let choice = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            p.x,
+            p.y,
+            0,
+            self.panel,
+            null(),
+        );
+        DestroyMenu(menu);
+        // TrackPopupMenu runs a nested message loop; collect any tokens it
+        // received while the main application state was borrowed.
+        self.replies();
+        PostMessageW(self.panel, WM_NULL, 0, 0);
+        match choice {
+            1 => {
+                PostMessageW(self.panel, CAPTURE, 0, 0);
+            }
+            2 => self.show_settings(),
+            3 => PostQuitMessage(0),
+            _ => {}
+        }
+    }
+
+    unsafe fn move_controls(&mut self) {
+        let window_dpi = GetDpiForWindow(self.panel);
+        if window_dpi != 0 && window_dpi != self.icons.dpi {
+            if let Some(icons) = ShellIcons::install(self.panel, window_dpi) {
+                self.icons = icons;
+                self.tray(NIM_MODIFY);
+            }
+        }
+        let dpi = self.view.dpi;
+        if self.fonts.as_ref().is_none_or(|(old, _)| *old != dpi) {
+            let fonts = [Font::new(16, false, dpi), Font::new(18, false, dpi)];
+            for (hwnd, font) in [self.key, self.text].into_iter().zip(&fonts) {
+                SendMessageW(hwnd, WM_SETFONT, font.0 as usize, 0);
+                SendMessageW(
+                    hwnd,
+                    EM_SETMARGINS,
+                    (EC_LEFTMARGIN | EC_RIGHTMARGIN) as _,
+                    0,
+                );
+            }
+            self.fonts = Some((dpi, fonts));
+        }
+        let output = self.view.answer_rect();
+        for (hwnd, a) in [(self.key, self.view.place(KEY_FIELD)), (self.text, output)] {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                a.x,
+                a.y,
+                a.w,
+                a.h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        self.measure_scroll_page();
+        self.visibility();
+    }
+    unsafe fn key_visibility(&self) {
+        // The panel draws the empty or saved-key hint. The native edit
+        // control never contains a stored credential.
+        let show = self.view.editing
+            && self.view.language_cursor.is_none()
+            && (self.view.has_key || self.view.focus == Some(Button::Key));
+        ShowWindow(self.key, if show { SW_SHOWNA } else { SW_HIDE });
+    }
+    unsafe fn visibility(&self) {
+        let edit = self.view.editing;
+        self.key_visibility();
+        ShowWindow(
+            self.text,
+            if !edit && !self.view.answer.is_empty() {
+                SW_SHOWNA
+            } else {
+                SW_HIDE
+            },
+        );
+        redraw(self.panel);
+    }
+    unsafe fn show_panel(&mut self, anchor: Option<R>) {
+        if IsIconic(self.panel) != 0 {
+            ShowWindow(self.panel, SW_RESTORE);
+        }
+        if IsZoomed(self.panel) != 0 {
+            ShowWindow(self.panel, SW_RESTORE);
+        }
+        self.view.maximized = None;
+        self.view.resized = None;
+        let p = mouse();
+        let (x, y) = if let Some(a) = anchor {
+            (a.x + a.w / 2, a.y + a.h / 2)
+        } else {
+            (p.x, p.y)
+        };
+        let (work, dpi) = capture::monitor(x, y);
+        self.view.dpi = panel_dpi(dpi, work);
+        let size = PANEL.scale(self.view.dpi);
+        let rect = if let Some(a) = anchor {
+            capture::beside(a, work, size.w, size.h, px(14, dpi))
+        } else {
+            size.shift(
+                work.x + (work.w - size.w) / 2,
+                work.y + (work.h - size.h) / 2,
+            )
+        };
+        self.move_controls();
+        SetWindowPos(
+            self.panel,
+            HWND_NOTOPMOST,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            SWP_SHOWWINDOW,
+        );
+        if GetDpiForWindow(self.panel) != self.icons.dpi {
+            self.move_controls();
+        }
+        SetForegroundWindow(self.panel);
+        SetFocus(self.panel);
+        redraw(self.panel);
+    }
+    unsafe fn toggle_maximize(&mut self) {
+        let command = if IsZoomed(self.panel) != 0 {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        ShowWindow(self.panel, command);
+        // WM_SIZE is synchronous and may arrive during this state borrow.
+        self.sync_size();
+    }
+    unsafe fn sync_size(&mut self) {
+        if IsIconic(self.panel) != 0 {
+            return;
+        }
+        let mut client = RECT::default();
+        if GetClientRect(self.panel, &mut client) == 0 || client.right <= 0 || client.bottom <= 0 {
+            return;
+        }
+        let size = r(0, 0, client.right, client.bottom);
+        if IsZoomed(self.panel) != 0 {
+            self.view.maximized = Some(size);
+        } else {
+            self.view.maximized = None;
+            if self.view.editing {
+                self.fit_view();
+            } else {
+                self.view.resized = Some(size);
+            }
+        }
+        self.view.hover = None;
+        self.move_controls();
+    }
+
+    // Settings retain their fixed form. Remember the answer size while the
+    // user visits Settings, and start each new selection at the default size.
+    unsafe fn fit_view(&self) {
+        if self.view.maximized.is_some() || IsIconic(self.panel) != 0 {
+            return;
+        }
+        let mut current = RECT::default();
+        GetWindowRect(self.panel, &mut current);
+        let size = self.view.bounds();
+        if current.right - current.left != size.w || current.bottom - current.top != size.h {
+            let (work, _) = capture::monitor(
+                (current.left + current.right) / 2,
+                (current.top + current.bottom) / 2,
+            );
+            let dest = size.shift(current.left, current.top).inside(work);
+            SetWindowPos(
+                self.panel,
+                null_mut(),
+                dest.x,
+                dest.y,
+                dest.w,
+                dest.h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    unsafe fn show_settings(&mut self) {
+        if self.screen.is_some() {
+            self.end_overlay();
+        }
+        if IsIconic(self.panel) != 0 {
+            ShowWindow(self.panel, SW_RESTORE);
+            self.sync_size();
+        }
+        if self.view.editing && IsWindowVisible(self.panel) != 0 {
+            SetForegroundWindow(self.panel);
+            return;
+        }
+        self.view.reset_focus();
+        self.view.editing = true;
+        self.view.draft = self.settings;
+        self.load_provider(self.settings.provider);
+        if self.registered.is_none() {
+            self.view.error = KEY_CONFLICT.into();
+        }
+        if IsWindowVisible(self.panel) == 0 {
+            self.show_panel(None);
+        } else {
+            self.fit_view();
+            self.move_controls();
+            SetFocus(self.panel);
+        }
+        if !self.view.saved_key {
+            self.focus(Some(Button::Key));
+        }
+        redraw(self.panel);
+    }
+    unsafe fn load_provider(&mut self, provider: Provider) {
+        let saved = match settings::key(provider) {
+            Ok(key) => !key.is_empty(),
+            Err(e) => {
+                self.view.error = e.into();
+                false
+            }
+        };
+        self.view.draft.provider = provider;
+        self.view.saved_key = saved;
+        self.view.has_key = false;
+        self.view.remove_key = false;
+        self.view.groq_confirmed = provider == Provider::Groq && saved;
+        SetWindowTextW(self.key, w!(""));
+    }
+    unsafe fn key_changed(&mut self) {
+        let input = field_text(self.key);
+        let value = input.trim();
+        if let Some(provider) = Provider::detect(value) {
+            if provider != self.view.draft.provider {
+                // Only the newly pasted key can change on Save. Leave the
+                // other credential untouched, including after Clear + paste.
+                self.view.draft.provider = provider;
+                self.view.saved_key = false;
+                self.view.remove_key = false;
+            }
+        }
+        self.view.has_key = !input.is_empty();
+        self.view.groq_confirmed =
+            self.view.draft.provider == Provider::Groq && self.view.saved_key && !self.view.has_key;
+        self.view.error.clear();
+        redraw(self.panel);
+    }
+    fn validate_key(&self, value: &str) -> Result<(), &'static str> {
+        let provider = self.view.draft.provider;
+        if (!value.is_empty() && Provider::detect(value) != Some(provider))
+            || (value.is_empty() && self.view.has_key)
+        {
+            return Err(provider.key_hint());
+        }
+        if value.is_empty() && !self.view.saved_key {
+            if self.view.needs_key {
+                return Err("Enter a key to send this selection.");
+            }
+            return Ok(());
+        }
+        if provider == Provider::Groq && !self.view.groq_confirmed {
+            return Err("Confirm the Groq Free plan to save.");
+        }
+        Ok(())
+    }
+    unsafe fn return_to_answer(&mut self) {
+        let switching = self.view.editing;
+        self.view.editing = false;
+        self.view.draft = self.settings;
+        self.view.reset_focus();
+        self.view.needs_key = false;
+        SetWindowTextW(self.key, w!(""));
+        if switching {
+            self.fit_view();
+        }
+        SetFocus(self.panel);
+        self.move_controls();
+    }
+    unsafe fn save(&mut self) -> Result<(), &'static str> {
+        let key = field_text(self.key);
+        let value = key.trim();
+        self.validate_key(value)?;
+        let draft = self.view.draft;
+        let replace = self.registered.is_none() || self.settings.shortcut != draft.shortcut;
+        let new_id = if self.registered == Some(1) { 2 } else { 1 };
+        if replace && !register(self.panel, new_id, draft.shortcut) {
+            return Err(KEY_CONFLICT);
+        }
+        let result = draft.save().and_then(|_| {
+            if !value.is_empty() || self.view.remove_key {
+                settings::store_key(draft.provider, value)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            if replace {
+                UnregisterHotKey(self.panel, new_id);
+            }
+            let _ = self.settings.save();
+            return Err(e);
+        }
+        if replace {
+            if let Some(old) = self.registered.replace(new_id) {
+                UnregisterHotKey(self.panel, old);
+            }
+        }
+        self.settings = draft;
+        self.view.saved_key = !value.is_empty() || self.view.saved_key;
+        self.view.has_key = false;
+        self.view.remove_key = false;
+        SetWindowTextW(self.key, w!(""));
+        self.tray(NIM_MODIFY);
+        Ok(())
+    }
+    unsafe fn hide(&mut self) {
+        ShowWindow(self.panel, SW_HIDE);
+        SetWindowTextW(self.key, w!(""));
+        SetWindowTextW(self.text, w!(""));
+        self.job = None;
+        self.crop = None;
+        self.view = Panel::new(self.settings);
+        self.scroll = scroll::Scrollbar::default();
+    }
+    unsafe fn start_capture(&mut self) {
+        if self.screen.is_some() {
+            self.cancel();
+            return;
+        }
+        if self.view.language_cursor.is_some() {
+            self.dismiss_languages();
+        }
+        self.previous = IsWindowVisible(self.panel) != 0;
+        // Cover tray captures as well as the shortcut. A visible unsaved
+        // provider selection must never send a new crop to the old provider.
+        if self.previous && self.view.editing && self.pending_settings() {
+            if IsIconic(self.panel) != 0 {
+                ShowWindow(self.panel, SW_RESTORE);
+            }
+            self.view.error = "Save changes before capturing.".into();
+            redraw(self.panel);
+            return;
+        }
+        if self.previous {
+            ShowWindow(self.panel, SW_HIDE);
+            DwmFlush();
+        }
+        self.view.recording = false;
+        self.menu_down = None;
+        self.screen = Screen::grab();
+        let Some(s) = &self.screen else {
+            self.show_settings();
+            self.view.error = "Capture failed. Try again on the normal desktop.".into();
+            return;
+        };
+        let a = s.bounds;
+        SetWindowPos(
+            self.overlay,
+            HWND_TOPMOST,
+            a.x,
+            a.y,
+            a.w,
+            a.h,
+            SWP_SHOWWINDOW,
+        );
+        SetForegroundWindow(self.overlay);
+        SetFocus(self.overlay);
+        SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
+        redraw(self.overlay);
+    }
+    fn pending_settings(&self) -> bool {
+        self.view.draft != self.settings
+            || self.view.has_key
+            || self.view.remove_key
+            || (self.view.saved_key
+                && self.view.draft.provider == Provider::Groq
+                && !self.view.groq_confirmed)
+    }
+    unsafe fn end_overlay(&mut self) {
+        self.screen = None;
+        self.menu_down = None;
+        ReleaseCapture();
+        ShowWindow(self.overlay, SW_HIDE);
+    }
+    unsafe fn cancel(&mut self) {
+        self.end_overlay();
+        if self.previous {
+            ShowWindow(self.panel, SW_SHOW);
+            SetForegroundWindow(self.panel);
+            SetFocus(self.panel);
+            redraw(self.panel);
+        }
+    }
+    unsafe fn select_action(&mut self, action: Action) {
+        let Some(s) = &self.screen else { return };
+        let Some(a) = s.area.filter(|_| s.ready()) else {
+            return;
+        };
+        let anchor = a.shift(s.bounds.x, s.bounds.y);
+        let crop = s.crop();
+        self.end_overlay();
+        let Some(crop) = crop else {
+            self.show_settings();
+            self.view.error = "Could not prepare the image. Try a smaller area.".into();
+            return;
+        };
+        self.job = None;
+        self.crop = Some(Arc::new(crop));
+        self.view.action = Some(action);
+        self.view.result_provider = self.settings.provider;
+        self.view.preview = false;
+        self.view.text_only = None;
+        self.view.answer.clear();
+        self.view.failure.clear();
+        self.view.busy = false;
+        self.view.copied = false;
+        self.view.editing = false;
+        SetWindowTextW(self.text, w!(""));
+        self.view.reset_focus();
+        self.show_panel(Some(anchor));
+        self.request();
+    }
+    unsafe fn request(&mut self) {
+        let (Some(action), Some(crop)) = (self.view.action, self.crop.clone()) else {
+            return;
+        };
+        let provider = self.settings.provider;
+        let key = if action == Action::Read {
+            String::new()
+        } else {
+            settings::key(provider).unwrap_or_default()
+        };
+        if key.is_empty() && action != Action::Read {
+            self.view.needs_key = true;
+            self.view.failure =
+                format!("Add your {} key in Settings, then retry.", provider.name());
+            self.show_settings();
+            return;
+        }
+        self.return_to_answer();
+        self.view.result_provider = provider;
+        self.view.failure.clear();
+        self.view.answer.clear();
+        self.view.busy = true;
+        self.view.copied = false;
+        self.view.preview = false;
+        SendMessageW(self.text, EM_SETREADONLY, 1, 0);
+        SetWindowTextW(self.text, w!(""));
+        self.job = match ai::start(
+            self.panel as _,
+            crop,
+            action,
+            LANGUAGES[self.settings.language],
+            provider,
+            key,
+            self.view.text_only.clone(),
+        ) {
+            Ok(job) => Some(job),
+            Err(e) => {
+                self.view.failure = e;
+                self.view.busy = false;
+                None
+            }
+        };
+        self.move_controls();
+    }
+    unsafe fn replies(&mut self) {
+        let Some(job) = &mut self.job else { return };
+        let mut complete = false;
+        let mut update = String::new();
+        for event in job.events.try_iter() {
+            match event {
+                Event::Token(text) => update.push_str(&text),
+                Event::Preview { text, reason } => {
+                    self.view.preview = true;
+                    self.view.failure = reason;
+                    self.view.answer.clear();
+                    SetWindowTextW(self.text, w!(""));
+                    SendMessageW(self.text, EM_SETREADONLY, 0, 0);
+                    update = text;
+                    complete = true;
+                }
+                Event::Done => complete = true,
+                Event::Error(e) => {
+                    self.view.failure = e;
+                    if let Some(text) = &self.view.text_only {
+                        if self.view.answer.is_empty()
+                            && update.is_empty()
+                            && !job.display.pending()
+                        {
+                            update = text.clone();
+                            self.view.preview = true;
+                            SendMessageW(self.text, EM_SETREADONLY, 0, 0);
+                        }
+                    }
+                    complete = true;
+                }
+            }
+        }
+        if !self.view.preview && self.view.action != Some(Action::Read) {
+            update = job.display.push(&update, complete);
+        }
+        if update.is_empty() && !complete {
+            return;
+        }
+        let first = self.view.answer.is_empty();
+        if !update.is_empty() {
+            self.append(&update);
+        }
+        if complete {
+            self.view.busy = false;
+            self.job = None;
+            self.move_controls();
+        } else if first {
+            self.visibility();
+        }
+        if complete || first {
+            redraw(self.panel);
+        }
+    }
+    unsafe fn append(&mut self, update: &str) {
+        // Append just the new characters. Preserve selection and scroll even
+        // when the reader is already partway through a long response.
+        self.view.answer.push_str(update);
+        if self.view.copied {
+            self.view.copied = false;
+            redraw(self.panel);
+        }
+        let mut start = 0u32;
+        let mut end = 0u32;
+        SendMessageW(
+            self.text,
+            EM_GETSEL,
+            (&mut start as *mut u32) as _,
+            (&mut end as *mut u32) as _,
+        );
+        let first_line = SendMessageW(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+        let out = update.replace(['\r', '\0'], "").replace('\n', "\r\n");
+        SendMessageW(self.text, WM_SETREDRAW, 0, 0);
+        SendMessageW(
+            self.text,
+            EM_SETSEL,
+            GetWindowTextLengthW(self.text) as usize,
+            -1,
+        );
+        SendMessageW(self.text, EM_REPLACESEL, 0, wide(&out).as_ptr() as _);
+        SendMessageW(self.text, EM_SETSEL, start as _, end as _);
+        let now = SendMessageW(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(self.text, EM_LINESCROLL, 0, first_line - now);
+        SendMessageW(self.text, WM_SETREDRAW, 1, 0);
+        if self.view.editing {
+            ShowWindow(self.text, SW_HIDE);
+        }
+        redraw(self.text);
+        self.invalidate_scroll();
+    }
+}
+
+impl App {
+    unsafe fn focus(&mut self, b: Option<Button>) {
+        self.view.focus = b;
+        self.key_visibility();
+        let target = match b {
+            Some(Button::Key) => self.key,
+            Some(Button::Text) => self.text,
+            _ => self.panel,
+        };
+        SetFocus(target);
+        redraw(self.panel);
+    }
+    unsafe fn dismiss_languages(&mut self) {
+        self.view.language_cursor = None;
+        self.view.pressed = None;
+        self.view.hover = None;
+        self.key_visibility();
+        redraw(self.panel);
+    }
+    unsafe fn action(&mut self, b: Button) {
+        use Button::*;
+        self.view.recording = false;
+        self.view.error.clear();
+        match b {
+            Close => self.hide(),
+            Minimize => {
+                ShowWindow(self.panel, SW_MINIMIZE);
+            }
+            Maximize => self.toggle_maximize(),
+            Return => self.return_to_answer(),
+            Record => {
+                self.view.recording = true;
+                self.focus(Some(Record));
+            }
+            Language => {
+                self.view.language_cursor = Some(self.view.draft.language);
+                self.focus(Some(Language));
+            }
+            LanguageItem(index) => {
+                self.view.draft.language = index;
+                self.dismiss_languages();
+                self.focus(Some(Language));
+            }
+            SelectProvider(provider) => {
+                if self.view.draft.provider != provider {
+                    self.load_provider(provider);
+                }
+                self.focus(Some(Key));
+            }
+            FreePlan => self.view.groq_confirmed = !self.view.groq_confirmed,
+            Privacy => {
+                if ShellExecuteW(
+                    self.panel,
+                    w!("open"),
+                    w!("https://openrouter.ai/settings/privacy"),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                ) as isize
+                    <= 32
+                {
+                    self.view.failure =
+                        "Visit openrouter.ai/settings/privacy in your browser.".into();
+                }
+            }
+            SendText => {
+                if self.view.preview && self.job.is_none() {
+                    let text = field_text(self.text);
+                    if text.trim().is_empty() {
+                        self.view.failure = "Enter some text first, or retry the image.".into();
+                    } else {
+                        self.view.text_only = Some(text);
+                        self.request();
+                    }
+                }
+            }
+            GetKey => {
+                let (url, fallback) = match self.view.draft.provider {
+                    Provider::OpenRouter => (
+                        w!("https://openrouter.ai/settings/keys"),
+                        "Visit openrouter.ai/settings/keys in your browser.",
+                    ),
+                    Provider::Groq => (
+                        w!("https://console.groq.com/keys"),
+                        "Visit console.groq.com/keys in your browser.",
+                    ),
+                };
+                if ShellExecuteW(self.panel, w!("open"), url, null(), null(), SW_SHOWNORMAL)
+                    as isize
+                    <= 32
+                {
+                    self.view.error = fallback.into();
+                }
+            }
+            Key | Text => self.focus(Some(b)),
+            Clear => {
+                SetWindowTextW(self.key, w!(""));
+                self.view.has_key = false;
+                self.view.remove_key |= self.view.saved_key;
+                self.view.saved_key = false;
+                self.view.groq_confirmed = false;
+                self.focus(Some(Key));
+            }
+            Save => match self.save() {
+                Ok(()) if self.view.needs_key => self.request(),
+                Ok(()) if self.view.action.is_some() => self.return_to_answer(),
+                Ok(()) => self.hide(),
+                Err(e) => self.view.error = e.into(),
+            },
+            New => {
+                if self.view.editing && !self.view.needs_key {
+                    if let Err(e) = self.save() {
+                        self.view.error = e.into();
+                        redraw(self.panel);
+                        return;
+                    }
+                }
+                self.start_capture();
+            }
+            Settings => self.show_settings(),
+            Copy => {
+                if !self.view.answer.is_empty() {
+                    let mut start = 0u32;
+                    let mut end = 0u32;
+                    SendMessageW(
+                        self.text,
+                        EM_GETSEL,
+                        (&mut start as *mut u32) as _,
+                        (&mut end as *mut u32) as _,
+                    );
+                    SendMessageW(self.text, EM_SETSEL, 0, -1);
+                    SendMessageW(self.text, WM_COPY, 0, 0);
+                    SendMessageW(self.text, EM_SETSEL, start as _, end as _);
+                    self.view.copied = true;
+                    SetTimer(self.panel, 1, 1500, None);
+                }
+            }
+            Run => {
+                if let Some(mut job) = self.job.take() {
+                    let tail = job.display.push("", true);
+                    if !tail.is_empty() {
+                        self.append(&tail);
+                    }
+                    self.view.busy = false;
+                    self.view.failure = "Stopped. Retry for a new answer.".into();
+                    self.move_controls();
+                } else {
+                    if self.view.preview {
+                        self.view.text_only = None;
+                    }
+                    self.request();
+                }
+            }
+        }
+        redraw(self.panel);
+    }
+
+    unsafe fn keyboard(&mut self, vk: u16) -> bool {
+        if let Some(s) = &mut self.screen {
+            match vk {
+                VK_ESCAPE => self.cancel(),
+                VK_LEFT | VK_RIGHT | VK_TAB if s.ready() => {
+                    let back = vk == VK_LEFT || (vk == VK_TAB && GetKeyState(VK_SHIFT as i32) < 0);
+                    let pos = match s.selected {
+                        None if back => 3,
+                        None => 0,
+                        Some(i) => (i + if back { 3 } else { 1 }) % 4,
+                    };
+                    s.selected = Some(pos);
+                    redraw(self.overlay);
+                }
+                VK_RETURN | VK_SPACE if s.ready() => {
+                    let id = s.selected.unwrap_or(0);
+                    self.select_action(ACTIONS[id]);
+                }
+                0x31..=0x34 if s.ready() => self.select_action(ACTIONS[(vk - 0x31) as usize]),
+                _ => return false,
+            }
+            return true;
+        }
+        if IsWindowVisible(self.panel) == 0 {
+            return false;
+        }
+        let down = |key: u16| GetKeyState(key as i32) < 0;
+        if let Some(at) = self.view.language_cursor {
+            let n = LANGUAGES.len();
+            match vk {
+                VK_ESCAPE | VK_TAB => self.dismiss_languages(),
+                VK_UP => self.view.language_cursor = Some((at + n - 1) % n),
+                VK_DOWN => self.view.language_cursor = Some((at + 1) % n),
+                VK_HOME => self.view.language_cursor = Some(0),
+                VK_END => self.view.language_cursor = Some(n - 1),
+                VK_RETURN | VK_SPACE => self.action(Button::LanguageItem(at)),
+                _ => return false,
+            }
+            redraw(self.panel);
+            return true;
+        }
+        if self.view.recording {
+            if vk == VK_ESCAPE {
+                self.view.recording = false;
+                self.view.error.clear();
+            } else if !matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN) {
+                let mut modifiers = 0;
+                for (k, flag) in [
+                    (VK_CONTROL, MOD_CONTROL),
+                    (VK_SHIFT, MOD_SHIFT),
+                    (VK_MENU, MOD_ALT),
+                    (VK_LWIN, MOD_WIN),
+                    (VK_RWIN, MOD_WIN),
+                ] {
+                    if down(k) {
+                        modifiers |= flag;
+                    }
+                }
+                let next = Shortcut {
+                    modifiers,
+                    key: vk as u32,
+                };
+                if next.usable() {
+                    self.view.draft.shortcut = next;
+                    self.view.recording = false;
+                    self.view.error.clear();
+                } else {
+                    self.view.error = "Try Ctrl + Shift + S or a function key such as F8.".into();
+                }
+            }
+            redraw(self.panel);
+            return true;
+        }
+        match vk {
+            VK_ESCAPE => {
+                if self.view.editing && self.view.action.is_some() {
+                    self.return_to_answer();
+                } else {
+                    self.hide();
+                }
+            }
+            VK_TAB => {
+                let items = self.view.buttons();
+                let back = down(VK_SHIFT);
+                let at = items.iter().position(|b| Some(*b) == self.view.focus);
+                let next = match at {
+                    Some(i) if back => (i + items.len() - 1) % items.len(),
+                    Some(i) => (i + 1) % items.len(),
+                    None if back => items.len() - 1,
+                    None => 0,
+                };
+                self.focus(Some(items[next]));
+            }
+            VK_RETURN | VK_SPACE => {
+                if let Some(b) = self
+                    .view
+                    .focus
+                    .filter(|v| !matches!(v, Button::Key | Button::Text))
+                {
+                    self.action(b);
+                } else if vk == VK_RETURN && self.view.editing {
+                    self.action(Button::Save);
+                } else {
+                    return false;
+                }
+            }
+            0x41 if down(VK_CONTROL)
+                && matches!(self.view.focus, Some(Button::Key | Button::Text)) =>
+            {
+                SendMessageW(GetFocus(), EM_SETSEL, 0, -1);
+            }
+            0x43 if down(VK_CONTROL) && !self.view.editing && GetFocus() != self.text => {
+                self.action(Button::Copy)
+            }
+            0x52 if down(VK_CONTROL) && !self.view.editing && !self.view.busy => {
+                self.action(Button::Run)
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    unsafe fn paint(&self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        if hwnd == self.overlay {
+            if let Some(s) = &self.screen {
+                s.draw(dc, ps.rcPaint);
+            }
+        } else if self.scroll_dirty_only(ps.rcPaint) {
+            let c = Canvas {
+                dc,
+                dpi: self.view.dpi,
+            };
+            c.fill(
+                self.view.scroll_gutter(),
+                if self.view.preview { INPUT } else { BG },
+            );
+            self.draw_scroll(&c);
+        } else {
+            let a = self.view.bounds();
+            if let Some(buf) = Buffer::new(dc, a.w, a.h) {
+                let c = Canvas {
+                    dc: buf.dc,
+                    dpi: self.view.dpi,
+                };
+                self.view.draw(&c);
+                self.draw_scroll(&c);
+                BitBlt(dc, 0, 0, a.w, a.h, buf.dc, 0, 0, SRCCOPY);
+            }
+        }
+        EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn overlay_message(&mut self, msg: u32, x: i32, y: i32) -> Option<LRESULT> {
+        let s = self.screen.as_mut()?;
+        match msg {
+            WM_RBUTTONDOWN | WM_CLOSE | WM_DISPLAYCHANGE | WM_CANCELMODE => self.cancel(),
+            WM_SETCURSOR => {
+                let cursor = if s.selected.is_some() {
+                    IDC_HAND
+                } else {
+                    IDC_CROSS
+                };
+                SetCursor(LoadCursorW(null_mut(), cursor));
+                return Some(1);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                self.menu_down = s.hit(x, y);
+                if self.menu_down.is_none() {
+                    s.begin(x, y);
+                }
+                SetCapture(self.overlay);
+                redraw(self.overlay);
+            }
+            WM_MOUSEMOVE => {
+                let menu = s.ready();
+                if s.dragging() {
+                    s.invalidate_selection(self.overlay);
+                }
+                if s.motion(x, y) {
+                    if menu {
+                        InvalidateRect(self.overlay, &s.menu().rect(), 0);
+                        SetCursor(LoadCursorW(
+                            null_mut(),
+                            if s.selected.is_some() {
+                                IDC_HAND
+                            } else {
+                                IDC_CROSS
+                            },
+                        ));
+                    } else {
+                        s.invalidate_selection(self.overlay);
+                    }
+                }
+            }
+            WM_LBUTTONUP => {
+                ReleaseCapture();
+                if let Some(id) = self.menu_down.take() {
+                    if s.hit(x, y) == Some(id) {
+                        self.select_action(ACTIONS[id]);
+                    }
+                } else {
+                    s.release(x, y);
+                    redraw(self.overlay);
+                }
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+    unsafe fn message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+        if msg == WM_PAINT {
+            self.paint(hwnd);
+            return Some(0);
+        }
+        if msg == WM_ACTIVATEAPP && wp == 0 && self.view.language_cursor.is_some() {
+            self.dismiss_languages();
+        }
+        if msg == WM_ACTIVATEAPP && wp == 0 && self.screen.is_some() {
+            self.end_overlay();
+            if self.previous {
+                ShowWindow(self.panel, SW_SHOWNA);
+            }
+            return None;
+        }
+        if hwnd == self.overlay {
+            return self.overlay_message(msg, x, y);
+        }
+        if self.scroll_message(msg, wp, x, y) {
+            return Some(0);
+        }
+        match msg {
+            WM_CLOSE => self.hide(),
+            WM_SIZE if wp != SIZE_MINIMIZED as usize => self.sync_size(),
+            WM_NCHITTEST => {
+                let mut p = POINT { x, y };
+                if ScreenToClient(hwnd, &mut p) != 0
+                    && self.view.bounds().has(p.x, p.y)
+                    && self.view.language_cursor.is_none()
+                {
+                    if !self.view.editing && self.view.maximized.is_none() {
+                        if let Some(edge) = resize_hit(self.view.bounds(), p, self.view.dpi) {
+                            return Some(edge as _);
+                        }
+                    }
+                    if p.y < px(TITLE_HEIGHT, self.view.dpi) && self.view.hit(p.x, p.y).is_none() {
+                        return Some(HTCAPTION as _);
+                    }
+                }
+                return Some(HTCLIENT as _);
+            }
+            WM_SYSCOMMAND if self.view.editing && wp as u32 & 0xfff0 == SC_SIZE => return Some(0),
+            WM_NCLBUTTONDBLCLK if wp == HTCAPTION as usize => self.toggle_maximize(),
+            WM_QUERYENDSESSION => return Some(1),
+            WM_ENDSESSION if wp != 0 => PostQuitMessage(0),
+            WM_HOTKEY if self.registered == Some(wp as i32) => {
+                if self.view.recording {
+                    self.view.recording = false;
+                    redraw(self.panel);
+                } else {
+                    self.start_capture();
+                }
+            }
+            TRAY => match lp as u32 {
+                WM_LBUTTONUP => self.show_settings(),
+                WM_RBUTTONUP => self.tray_menu(),
+                _ => {}
+            },
+            REPLY => self.replies(),
+            SHOW_SETTINGS => self.show_settings(),
+            CAPTURE => self.start_capture(),
+            WM_TIMER if wp == 1 => {
+                KillTimer(self.panel, 1);
+                self.view.copied = false;
+                redraw(self.panel);
+            }
+            WM_DPICHANGED => {
+                let target = *(lp as *const RECT);
+                let (work, _) = capture::monitor(
+                    (target.left + target.right) / 2,
+                    (target.top + target.bottom) / 2,
+                );
+                let old_dpi = self.view.dpi;
+                self.view.dpi = panel_dpi(wp as u16 as u32, work);
+                if let Some(size) = &mut self.view.resized {
+                    let scale =
+                        |n| (n * self.view.dpi as i32 + old_dpi as i32 / 2) / old_dpi as i32;
+                    let min = MIN_ANSWER.scale(self.view.dpi);
+                    size.w = scale(size.w).max(min.w).min(work.w);
+                    size.h = scale(size.h).max(min.h).min(work.h);
+                }
+                let dest = if IsZoomed(hwnd) != 0 {
+                    work
+                } else {
+                    self.view
+                        .bounds()
+                        .shift(target.left, target.top)
+                        .inside(work)
+                };
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    dest.x,
+                    dest.y,
+                    dest.w,
+                    dest.h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                self.sync_size();
+            }
+            WM_COMMAND => {
+                let child = lp as HWND;
+                match (wp >> 16) as u32 {
+                    EN_SETFOCUS => {
+                        self.view.focus = Some(if child == self.key {
+                            Button::Key
+                        } else {
+                            Button::Text
+                        });
+                        self.view.recording = false;
+                        redraw(hwnd);
+                    }
+                    EN_CHANGE if child == self.key => {
+                        self.key_changed();
+                    }
+                    EN_VSCROLL | EN_CHANGE if child == self.text => self.invalidate_scroll(),
+                    _ => {}
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let hit = self.view.hit(x, y);
+                if self.view.language_cursor.is_some() && hit.is_none() {
+                    self.dismiss_languages();
+                    return Some(0);
+                }
+                self.view.recording = false;
+                self.focus(None);
+                if hit.is_some() {
+                    self.view.pressed = hit;
+                    SetCapture(hwnd);
+                }
+                redraw(hwnd);
+            }
+            WM_LBUTTONUP => {
+                ReleaseCapture();
+                if let Some(b) = self.view.pressed.take() {
+                    if self.view.hit(x, y) == Some(b) {
+                        self.action(b);
+                    }
+                }
+                redraw(hwnd);
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if self.view.pressed.take().is_some() {
+                    redraw(hwnd);
+                }
+                return None;
+            }
+            WM_MOUSEMOVE => {
+                let hit = self.view.hit(x, y);
+                if let Some(Button::LanguageItem(i)) = hit {
+                    self.view.language_cursor = Some(i);
+                }
+                if self.view.hover != hit {
+                    self.view.hover = hit;
+                    let mut t = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        ..Default::default()
+                    };
+                    TrackMouseEvent(&mut t);
+                    redraw(hwnd);
+                }
+            }
+            WM_SETCURSOR
+                if lp as u16 as u32 == HTCLIENT
+                    && self.view.hover.is_some_and(|b| !b.is_caption()) =>
+            {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                return Some(1);
+            }
+            WM_MOUSELEAVE => {
+                self.view.hover = None;
+                redraw(hwnd);
+            }
+            _ if msg == self.taskbar && msg != 0 => {
+                self.tray(NIM_ADD);
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        unsafe {
+            self.job = None;
+            if let Some(id) = self.registered {
+                UnregisterHotKey(self.panel, id);
+            }
+            self.tray(NIM_DELETE);
+            DestroyWindow(self.overlay);
+            DestroyWindow(self.panel);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe fn check_frame(hwnd: HWND, buf: &Buffer, maximized: bool) {
+        // A custom window region would cut away painted corner pixels.
+        assert_eq!(GetWindowRgnBox(hwnd, &mut RECT::default()), 0);
+        let edge = bgr(if maximized { BG } else { OUTLINE });
+        for x in [0, buf.width - 1] {
+            for y in [0, buf.height - 1] {
+                let (dx, dy) = (if x == 0 { 1 } else { -1 }, if y == 0 { 1 } else { -1 });
+                assert_eq!(GetPixel(buf.dc, x, y), edge);
+                assert_eq!(GetPixel(buf.dc, x + dx, y), edge);
+                assert_eq!(GetPixel(buf.dc, x, y + dy), edge);
+                assert_eq!(GetPixel(buf.dc, x + dx, y + dy), bgr(BG));
+            }
+        }
+    }
+
+    #[test]
+    fn restored_panel_fits_the_work_area() {
+        let work = r(0, 0, 1920, 1080);
+        assert_eq!(panel_dpi(96, work), 96);
+        assert_eq!(panel_dpi(144, work), 144);
+        let small = r(0, 0, 640, 500);
+        let actual = PANEL.scale(panel_dpi(144, small));
+        assert!(actual.w <= small.w && actual.h <= small.h);
+    }
+
+    unsafe fn check_symbol(dc: HDC, area: R, background: u32) {
+        // The two arcs and center must survive resampling, even at 16 px.
+        let check = |x, y, color| {
+            let at = (area.x + area.w * x / 100, area.y + area.h * y / 100);
+            let pixel = GetPixel(dc, at.0, at.1);
+            let expected = bgr(color);
+            for (a, b) in pixel.to_le_bytes().into_iter().zip(expected.to_le_bytes()) {
+                assert!(
+                    a.abs_diff(b) <= 20,
+                    "{area:?} at {at:?}: {pixel:#x} vs {expected:#x}"
+                );
+            }
+        };
+        check(42, 24, 0xd0d6df);
+        check(50, 34, 0x090d16);
+        check(50, 50, 0xd0d6df);
+        check(58, 76, 0x305395);
+        assert_eq!(GetPixel(dc, area.x, area.y), bgr(background));
+    }
+
+    #[test]
+    fn shell_icon_preserves_the_supplied_artwork_on_light_and_dark_backgrounds() {
+        unsafe {
+            let dc = GetDC(null_mut());
+            let bitmap = Buffer::new(dc, 256, 256).unwrap();
+            ReleaseDC(null_mut(), dc);
+            let canvas = Canvas {
+                dc: bitmap.dc,
+                dpi: 96,
+            };
+            for size in [
+                16, 20, 24, 28, 30, 32, 36, 40, 44, 48, 56, 60, 64, 72, 80, 96, 128, 256,
+            ] {
+                let icon = LoadImageW(
+                    GetModuleHandleW(null()),
+                    1usize as _,
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    LR_DEFAULTCOLOR,
+                );
+                assert!(!icon.is_null(), "Missing {size}px icon");
+                for background in [BG, INK] {
+                    canvas.fill(r(0, 0, size, size), background);
+                    assert_ne!(
+                        DrawIconEx(canvas.dc, 0, 0, icon, size, size, 0, null_mut(), DI_NORMAL),
+                        0
+                    );
+                    if size <= 48 {
+                        // Small shell assets have a wider, higher-contrast mark.
+                        let rgb = |x, y| {
+                            GetPixel(canvas.dc, size * x / 100, size * y / 100).to_le_bytes()
+                        };
+                        assert_eq!(GetPixel(canvas.dc, 0, 0), bgr(background));
+                        assert!(rgb(50, 50)[0] >= 210, "{size}px center");
+                        assert!(rgb(26, 25)[0] >= 180, "{size}px arc width");
+                        let [red, green, blue, _] = rgb(58, 76);
+                        assert!(
+                            red < green && green < blue && blue >= 170,
+                            "{size}px lower arc"
+                        );
+                    } else {
+                        check_symbol(canvas.dc, r(0, 0, size, size), background);
+                    }
+                }
+                DestroyIcon(icon);
+            }
+        }
+    }
+
+    unsafe fn render_answer(app: &mut App, dc: HDC, name: &str) {
+        app.move_controls();
+        let dpi = app.view.dpi;
+        let a = app.view.bounds();
+        let buf = Buffer::new(dc, a.w, a.h).unwrap();
+        let canvas = Canvas { dc: buf.dc, dpi };
+        app.view.draw(&canvas);
+        check_frame(app.panel, &buf, app.view.maximized.is_some());
+        app.draw_scroll(&canvas);
+        if !app.view.answer.is_empty() {
+            let mut font = LOGFONTW::default();
+            let handle = SendMessageW(app.text, WM_GETFONT, 0, 0);
+            assert_ne!(
+                GetObjectW(
+                    handle as _,
+                    size_of::<LOGFONTW>() as _,
+                    (&mut font as *mut LOGFONTW).cast()
+                ),
+                0
+            );
+            assert_eq!((font.lfHeight, font.lfWeight), (-px(18, dpi), 600));
+            SaveDC(buf.dc);
+            let output = app.view.answer_rect();
+            SetViewportOrgEx(buf.dc, output.x, output.y, null_mut());
+            SendMessageW(
+                app.text,
+                WM_PRINTCLIENT,
+                buf.dc as _,
+                (PRF_CLIENT | PRF_ERASEBKGND) as _,
+            );
+            RestoreDC(buf.dc, -1);
+        }
+        snapshot(&buf, name);
+    }
+
+    unsafe fn check_resize(app: App, dc: HDC) -> App {
+        let hwnd = app.panel;
+        let edit = app.text;
+        let text = field_text(edit);
+        SendMessageW(edit, EM_SETSEL, 0, 5);
+        APP.with(|cell| cell.replace(Some(app)));
+        let mut window = RECT::default();
+        GetWindowRect(hwnd, &mut window);
+        let mut limits = MINMAXINFO::default();
+        SendMessageW(
+            hwnd,
+            WM_GETMINMAXINFO,
+            0,
+            (&mut limits as *mut MINMAXINFO) as _,
+        );
+        let minimum = MIN_ANSWER.scale(GetDpiForWindow(hwnd));
+        assert_eq!(
+            (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y),
+            (minimum.w, minimum.h)
+        );
+        for (x, y, expected) in [
+            (0, 0, HTTOPLEFT),
+            (519, 0, HTTOPRIGHT),
+            (0, 484, HTBOTTOMLEFT),
+            (519, 484, HTBOTTOMRIGHT),
+            (6, 6, HTTOPLEFT),
+            (250, 3, HTTOP),
+            (513, 6, HTTOPRIGHT),
+            (3, 190, HTLEFT),
+            (518, 190, HTRIGHT),
+            (6, 478, HTBOTTOMLEFT),
+            (250, 482, HTBOTTOM),
+            (513, 478, HTBOTTOMRIGHT),
+            (175, 24, HTCAPTION),
+            (450, 30, HTCLIENT),
+        ] {
+            let point =
+                ((window.left + x) as u16 as isize) | (((window.top + y) as u16 as isize) << 16);
+            assert_eq!(
+                SendMessageW(hwnd, WM_NCHITTEST, 0, point),
+                expected as isize
+            );
+        }
+        for (size, name) in [
+            (MIN_ANSWER, "answer-small"),
+            (r(0, 0, 720, 340), "answer-wide"),
+            (PANEL, "answer"),
+        ] {
+            assert_ne!(
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    size.w,
+                    size.h,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER
+                ),
+                0
+            );
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            assert_eq!((client.right, client.bottom), (size.w, size.h));
+            state(|a| {
+                assert_eq!(a.view.bounds(), size);
+                let mut output = RECT::default();
+                GetClientRect(edit, &mut output);
+                let rect = a.view.answer_rect();
+                assert_eq!((output.right, output.bottom), (rect.w, rect.h));
+                assert_eq!(field_text(edit), text);
+                assert_eq!(SendMessageW(edit, EM_GETSEL, 0, 0), 5 << 16);
+                SendMessageW(edit, EM_SETSEL, 0, 0);
+                render_answer(a, dc, name);
+                if size == MIN_ANSWER {
+                    a.view.editing = true;
+                    a.fit_view();
+                    GetClientRect(hwnd, &mut client);
+                    assert_eq!((client.right, client.bottom), (PANEL.w, PANEL.h));
+                    a.return_to_answer();
+                    GetClientRect(hwnd, &mut client);
+                    assert_eq!((client.right, client.bottom), (size.w, size.h));
+                }
+                SendMessageW(edit, EM_SETSEL, 0, 5);
+            })
+            .unwrap();
+        }
+        APP.with(|cell| cell.take().unwrap())
+    }
+
+    unsafe fn check_scrollbar(mut app: App, dc: HDC) -> App {
+        let edit = app.text;
+        let first = || SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+        assert_eq!(GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VSCROLL, 0);
+        let wheel_down = ((-120i16) as u16 as usize) << 16;
+        assert!(!app.scroll_message(WM_MOUSEWHEEL, wheel_down, 0, 0));
+        assert_eq!(first(), 0);
+        app.view.action = Some(Action::Read);
+        let sample = (1..=30)
+            .map(|i| format!("Line {i:02}   Sample text for scrolling"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        SetWindowTextW(edit, w!(""));
+        app.view.answer.clear();
+        app.append(&sample);
+        SendMessageW(edit, EM_SETSEL, 0, 4);
+        render_answer(&mut app, dc, "scroll");
+        let track = app.view.scroll_gutter();
+        let (x, y) = (track.x + track.w / 2, track.y + 2);
+        assert_eq!(track.x, app.view.answer_rect().right());
+        // Exercise the real EDIT subclass and parent message path.
+        APP.with(|cell| cell.replace(Some(app)));
+        SendMessageW(edit, WM_MOUSEWHEEL, wheel_down, 0);
+        let mut app = APP.with(|cell| cell.take().unwrap());
+        let mut lines = 3u32;
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            (&mut lines as *mut u32).cast(),
+            0,
+        );
+        assert_eq!(first() > 0, lines != 0);
+        assert!(app.scroll_message(WM_LBUTTONDOWN, 0, x, track.bottom() - 1));
+        assert!(first() > 0);
+        app.scroll_message(WM_MOUSEMOVE, 0, x, y);
+        render_answer(&mut app, dc, "scroll-hover");
+        SendMessageW(edit, EM_LINESCROLL, 0, -first());
+        assert!(app.scroll_message(WM_LBUTTONDOWN, 0, x, y));
+        assert!(app.scroll_message(WM_MOUSEMOVE, 0, x, track.bottom() + 40));
+        let bottom = first();
+        assert_eq!(bottom as i32, 30 - app.scroll.page);
+        render_answer(&mut app, dc, "scroll-drag");
+        assert!(app.scroll_message(WM_LBUTTONUP, 0, x, track.bottom() + 40));
+        assert_eq!(SendMessageW(edit, EM_GETSEL, 0, 0), 4 << 16);
+        app.append("\nOne more line");
+        assert_eq!(first(), bottom);
+        app.view.dpi = 144;
+        render_answer(&mut app, dc, "scroll-144");
+        app.view.dpi = 96;
+        app.view.action = Some(Action::Solve);
+        app.move_controls();
+        app
+    }
+
+    // Offscreen rendering only. No user pixels, credentials or network access.
+    unsafe fn snapshot(buf: &Buffer, name: &str) {
+        let Some(folder) = std::env::var_os("SSAI_PREVIEWS") else {
+            return;
+        };
+        let file =
+            std::fs::File::create(std::path::Path::new(&folder).join(format!("ssai-{name}.png")))
+                .unwrap();
+        let mut encoder = png::Encoder::new(file, buf.width as _, buf.height as _);
+        let pixels = buf.rgb().unwrap();
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+    }
+
+    #[test]
+    fn native_flow() {
+        unsafe {
+            let mut token = 0;
+            let startup = GdiplusStartupInput {
+                GdiplusVersion: 1,
+                ..Default::default()
+            };
+            assert_eq!(GdiplusStartup(&mut token, &startup, null_mut()), 0);
+            let mut app = App::create().unwrap();
+            app.settings = Settings::default();
+            app.view = Panel::new(app.settings);
+            let dc = GetDC(null_mut());
+            let overlay = Buffer::new(dc, 620, 288).unwrap();
+            let mut screen = Screen::fixture(dc);
+            let check_brightness = |screen: &Screen| {
+                screen.draw(overlay.dc, screen.bounds.rect());
+                assert_eq!(GetPixel(overlay.dc, 10, 10), bgr(0xfafafa));
+                assert_eq!(GetPixel(overlay.dc, 580, 280), bgr(0xfafafa));
+            };
+            check_brightness(&screen);
+            check_symbol(overlay.dc, r(156, 42, 30, 30), BG);
+            snapshot(&overlay, "capture-hint");
+            screen.begin(478, 147);
+            screen.motion(142, 47);
+            let original = screen.crop().unwrap();
+            check_brightness(&screen);
+            let tinted = GetPixel(overlay.dc, 164, 130);
+            for (x, y) in [(142, 47), (477, 47), (142, 146), (477, 146), (240, 47)] {
+                assert_eq!(GetPixel(overlay.dc, x, y), bgr(SELECT_EDGE));
+            }
+            for (x, y) in [(141, 47), (142, 46), (160, 25), (478, 146), (142, 147)] {
+                assert_eq!(GetPixel(overlay.dc, x, y), bgr(0xfafafa));
+            }
+            assert_eq!(GetPixel(overlay.dc, 143, 48), tinted);
+            let [red, green, blue, _] = tinted.to_le_bytes();
+            assert!(
+                red > 200 && red < green && green < blue,
+                "tint: {tinted:#x}"
+            );
+            assert_eq!(GetPixel(overlay.dc, 134, 130), bgr(0xfafafa));
+            snapshot(&overlay, "drag");
+            screen.release(142, 47);
+            screen.dpi = 96;
+            screen.work = screen.bounds;
+            screen.motion(140, 180);
+            assert!(screen.ready());
+            assert_eq!(screen.selected, Some(0));
+            assert_eq!(original.width, 336);
+            check_brightness(&screen);
+            assert_eq!(GetPixel(overlay.dc, 164, 130), tinted);
+            screen.draw(overlay.dc, r(158, 120, 22, 20).rect());
+            assert_eq!(GetPixel(overlay.dc, 164, 130), tinted);
+            assert_eq!(screen.crop().unwrap().rgb, original.rgb);
+            snapshot(&overlay, "toolbar");
+            app.view.focus = Some(Button::Key);
+            for dpi in [96, 120, 144, 192] {
+                app.view.dpi = dpi;
+                app.move_controls();
+                let a = PANEL.scale(dpi);
+                let buf = Buffer::new(dc, a.w, a.h).unwrap();
+                app.view.draw(&Canvas { dc: buf.dc, dpi });
+                check_frame(app.panel, &buf, false);
+                let pixel = |x, y| GetPixel(buf.dc, px(x, dpi), px(y, dpi));
+                check_symbol(buf.dc, r(15, 13, 34, 34).scale(dpi), BG);
+                assert_eq!(pixel(93, 30), bgr(INK), "{dpi} DPI lettering");
+                snapshot(&buf, &format!("settings-{dpi}"));
+                assert_eq!(
+                    app.view.hit(px(440, dpi), px(224, dpi)),
+                    Some(Button::SelectProvider(Provider::Groq))
+                );
+                app.view.draft.provider = Provider::Groq;
+                assert_eq!(
+                    app.view.hit(px(50, dpi), px(385, dpi)),
+                    Some(Button::FreePlan)
+                );
+                app.view.draw(&Canvas { dc: buf.dc, dpi });
+                snapshot(&buf, &format!("groq-{dpi}"));
+                assert_eq!(pixel(29, 392), bgr(INPUT));
+                assert_eq!(
+                    app.view.hit(px(29, dpi), px(392, dpi)),
+                    Some(Button::FreePlan)
+                );
+                app.action(Button::FreePlan);
+                app.view.focus = None;
+                app.view.saved_key = true;
+                app.view.draw(&Canvas { dc: buf.dc, dpi });
+                snapshot(&buf, &format!("groq-checked-{dpi}"));
+                // Solid blue surrounds a white tick with clear space on each side.
+                assert_eq!(pixel(21, 392), bgr(PRIMARY));
+                assert_eq!(pixel(36, 392), bgr(PRIMARY));
+                assert!((px(388, dpi)..px(396, dpi)).any(|y| {
+                    let [red, green, blue, _] = GetPixel(buf.dc, px(29, dpi), y).to_le_bytes();
+                    red > 210 && green > 210 && blue > 210
+                }));
+                app.view.hover = Some(Button::Close);
+                app.view.draw(&Canvas { dc: buf.dc, dpi });
+                check_frame(app.panel, &buf, false);
+                assert_eq!(pixel(466, 12), bgr(PRIMARY));
+                assert_eq!(pixel(507, 47), bgr(PRIMARY));
+                assert_eq!(pixel(508, 47), bgr(BG));
+                assert_eq!(pixel(466, 11), bgr(BG));
+                app.view.hover = None;
+                app.view.saved_key = false;
+                app.view.focus = Some(Button::Key);
+                app.action(Button::FreePlan);
+                app.view.draft.provider = Provider::OpenRouter;
+            }
+            app.view.dpi = 96;
+            app.move_controls();
+            app.action(Button::Language);
+            assert_eq!(GetWindowLongW(app.key, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+            let menu = Buffer::new(dc, 520, 485).unwrap();
+            app.view.draw(&Canvas {
+                dc: menu.dc,
+                dpi: 96,
+            });
+            snapshot(&menu, "languages");
+            app.action(Button::LanguageItem(2));
+            assert_eq!(app.view.draft.language, 2);
+            assert!(app.view.language_cursor.is_none());
+            app.action(Button::Language);
+            app.dismiss_languages();
+            assert_eq!(app.view.draft.language, 2);
+            app.view.draft.language = 0;
+            let mut limits = MINMAXINFO::default();
+            SendMessageW(
+                app.panel,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut limits as *mut MINMAXINFO) as _,
+            );
+            let (work, _) = capture::monitor(0, 0);
+            assert_eq!((limits.ptMaxSize.x, limits.ptMaxSize.y), (work.w, work.h));
+            app.view.dpi = 96;
+            app.move_controls();
+            // Mimic replacing a saved OpenRouter key with a pasted Groq key.
+            // No credential reads or writes, and no network calls.
+            app.view.saved_key = true;
+            app.focus(None);
+            assert!(!app.pending_settings());
+            assert_eq!(GetWindowLongW(app.key, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+            assert!(field_text(app.key).is_empty());
+            let buf = Buffer::new(dc, 520, 485).unwrap();
+            app.view.draw(&Canvas {
+                dc: buf.dc,
+                dpi: 96,
+            });
+            snapshot(&buf, "saved-key");
+            app.view.hover = Some(Button::Close);
+            app.view.draw(&Canvas {
+                dc: buf.dc,
+                dpi: 96,
+            });
+            snapshot(&buf, "window-controls");
+            app.view.hover = None;
+            app.action(Button::Key);
+            assert_ne!(GetWindowLongW(app.key, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+            assert_ne!(GetWindowLongW(app.key, GWL_STYLE) & ES_PASSWORD, 0);
+            app.action(Button::Clear);
+            assert!(app.view.remove_key);
+            SetWindowTextW(app.key, w!("  gsk_synthetic_example  "));
+            app.message(
+                app.panel,
+                WM_COMMAND,
+                ((EN_CHANGE as usize) << 16) | 10,
+                app.key as _,
+            );
+            assert!(app.pending_settings());
+            assert_eq!(app.view.draft.provider, Provider::Groq);
+            assert!(!app.view.remove_key && !app.view.saved_key);
+            let value = field_text(app.key);
+            let error = app.validate_key(value.trim()).unwrap_err();
+            assert!(error.contains("Free plan"));
+            app.view.error = error.into();
+            app.view.draw(&Canvas {
+                dc: buf.dc,
+                dpi: 96,
+            });
+            snapshot(&buf, "groq-confirm");
+            app.action(Button::FreePlan);
+            assert!(app.validate_key(value.trim()).is_ok());
+            assert!(app.validate_key("sk-or-synthetic-example").is_err());
+            SetWindowTextW(app.key, w!("sk-or-synthetic-example"));
+            app.key_changed();
+            assert_eq!(app.view.draft.provider, Provider::OpenRouter);
+            assert!(app.validate_key(&field_text(app.key)).is_ok());
+            assert!(!app.view.buttons().contains(&Button::FreePlan));
+            app.action(Button::Clear);
+            app.view.needs_key = true;
+            assert!(app.validate_key("").is_err());
+            app.view = Panel::new(Settings::default());
+            app.view.action = Some(Action::Solve);
+            app.return_to_answer();
+            app.job = Some(ai::fixture());
+            app.view.busy = true;
+            render_answer(&mut app, dc, "loading");
+            app.replies();
+            assert!(!app.view.busy);
+            assert!(field_text(app.text).starts_with("x = 5"));
+            let mut app = check_resize(app, dc);
+            app.view.resized = None;
+            SendMessageW(app.text, EM_SETSEL, 0, 0);
+            for dpi in [120, 144, 192] {
+                app.view.dpi = dpi;
+                render_answer(&mut app, dc, &format!("answer-{dpi}"));
+            }
+            app.view.dpi = 96;
+            app.view.maximized = Some(r(0, 0, 1280, 720));
+            render_answer(&mut app, dc, "answer-maximized");
+            app.view.maximized = None;
+            app.move_controls();
+            SendMessageW(app.text, EM_SETSEL, 0, 5);
+            app.append("\nAdditional text.");
+            assert!(field_text(app.text).ends_with("\r\nAdditional text."));
+            assert_eq!(SendMessageW(app.text, EM_GETSEL, 0, 0), 5 << 16);
+            let mut app = check_scrollbar(app, dc);
+            let raw = crate::answer::tests::PHYSICS;
+            app.view.answer.clear();
+            SetWindowTextW(app.text, w!(""));
+            app.job = Some(ai::fixture_text(&[raw]));
+            app.replies();
+            let expected = crate::answer::tests::DISPLAY;
+            assert_eq!(app.view.answer, expected);
+            assert_eq!(field_text(app.text), expected.replace('\n', "\r\n"));
+            render_answer(&mut app, dc, "physics");
+            app.view.resized = Some(MIN_ANSWER);
+            render_answer(&mut app, dc, "physics-small");
+            app.view.resized = None;
+            app.view.dpi = 144;
+            render_answer(&mut app, dc, "physics-144");
+            app.view.dpi = 96;
+            app.view.action = Some(Action::Read);
+            app.view.answer.clear();
+            SetWindowTextW(app.text, w!(""));
+            let literal = r"$x^2$ and \frac{a}{b}";
+            app.job = Some(ai::fixture_text(&[literal]));
+            app.replies();
+            assert_eq!(field_text(app.text), literal);
+            app.view.action = Some(Action::Solve);
+            app.job = Some(ai::preview_fixture());
+            app.replies();
+            assert!(app.view.preview && !app.view.busy);
+            assert_eq!(app.view.hit(382, 446), Some(Button::SendText));
+            assert_eq!(GetWindowLongW(app.text, GWL_STYLE) & ES_READONLY, 0);
+            assert_eq!(field_text(app.text), "Solve for x:\r\n5x + 7 = 32");
+            render_answer(&mut app, dc, "text-retry");
+            app.view.resized = Some(MIN_ANSWER);
+            render_answer(&mut app, dc, "text-retry-small");
+            app.view.resized = None;
+            app.view.preview = false;
+            app.view.answer.clear();
+            app.view.failure = ai::PRIVACY_MESSAGE.into();
+            render_answer(&mut app, dc, "privacy");
+            for (kind, icon) in [(ICON_SMALL, app.icons.tray), (ICON_BIG, app.icons.taskbar)] {
+                assert!(!icon.is_null());
+                assert_eq!(
+                    SendMessageW(app.panel, WM_GETICON, kind as _, 0),
+                    icon as LRESULT
+                );
+            }
+            let test_key = Shortcut {
+                modifiers: MOD_ALT | MOD_SHIFT | MOD_CONTROL,
+                key: VK_F24 as u32,
+            };
+            assert!(register(app.panel, 17, test_key));
+            assert_ne!(UnregisterHotKey(app.panel, 17), 0);
+            ReleaseDC(null_mut(), dc);
+            drop(app);
+            GdiplusShutdown(token);
+        }
+    }
+}

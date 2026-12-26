@@ -1,0 +1,485 @@
+//! Convert common model math to selectable text. Only incomplete markup waits
+//! for another token; text already shown in the native EDIT never moves.
+
+#[derive(Default)]
+pub struct AnswerText {
+    pending: String,
+}
+
+impl AnswerText {
+    pub fn pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn push(&mut self, token: &str, finished: bool) -> String {
+        self.pending.push_str(token);
+        let mut output = String::new();
+        // A malformed delimiter must not hold an unbounded response.
+        let end = finished || self.pending.len() >= 8192;
+        let used = prose(&self.pending, end, &mut output);
+        self.pending.drain(..used);
+        output
+    }
+}
+
+fn prose(input: &str, end: bool, out: &mut String) -> usize {
+    let mut s = input;
+    while !s.is_empty() {
+        let plain = s
+            .find(['$', '\\', '`', '*', '^', '_', ':'])
+            .unwrap_or(s.len());
+        out.push_str(&s[..plain]);
+        s = &s[plain..];
+        let Some(first) = s.chars().next() else { break };
+        if !end && matches!(s, "$" | "\\" | "`" | "``" | "*" | "^" | "_") {
+            break;
+        }
+        // Code is literal, including dollar signs, underscores and backslashes.
+        if first == '`' {
+            let fence = if s.starts_with("```") { "```" } else { "`" };
+            let body = &s[fence.len()..];
+            if let Some((code, rest)) = body.split_once(fence) {
+                let code = if fence == "```" {
+                    code.split_once('\n')
+                        .map_or(code, |(_, lines)| lines)
+                        .trim_end_matches('\n')
+                } else {
+                    code
+                };
+                out.push_str(code);
+                s = rest;
+                continue;
+            }
+            if !end {
+                break;
+            }
+            out.push_str(s);
+            return input.len();
+        }
+        if let Some(body) = s.strip_prefix("**") {
+            if let Some((bold, rest)) = body.split_once("**") {
+                if !bold.is_empty() && bold.trim() == bold {
+                    prose(bold, true, out);
+                    s = rest;
+                    continue;
+                }
+            } else if !end && !body.starts_with(char::is_whitespace) {
+                break;
+            }
+        }
+        // A short inline label can share the line with prose. Keep longer
+        // calculations after a colon together on a fresh line.
+        let candidate = if let Some(after) = s.strip_prefix(':') {
+            let after = after.trim_start_matches([' ', '\t']);
+            if !end && matches!(after, "" | "\\" | "$") {
+                break;
+            }
+            after
+        } else {
+            s
+        };
+        let delimiters = [("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]")];
+        if let Some((open, close)) = delimiters
+            .into_iter()
+            .find(|(left, _)| candidate.starts_with(left))
+        {
+            let body = &candidate[open.len()..];
+            let pair = body
+                .match_indices(close)
+                .find(|(i, _)| !body[..*i].ends_with('\\'));
+            if let Some((pos, _)) = pair {
+                let formula = &body[..pos];
+                // Don't swallow the dollar signs in prices like "$5 to $10".
+                let price = open == "$"
+                    && formula.starts_with(|c: char| c.is_ascii_digit())
+                    && formula.ends_with(char::is_whitespace);
+                if !price && !formula.trim().is_empty() {
+                    let rendered = math(formula, 0);
+                    if first == ':'
+                        && rendered.chars().count() >= 16
+                        && rendered.contains(['=', '≈'])
+                    {
+                        out.push_str(":\n");
+                    } else {
+                        out.push_str(&s[..s.len() - candidate.len()]);
+                    }
+                    out.push_str(&rendered);
+                    s = &body[pos + close.len()..];
+                    continue;
+                }
+            } else if !end {
+                break;
+            } else if first != ':' && (open != "$" || body.contains(['=', '^', '_', '\\'])) {
+                // A stopped or truncated stream can still contain useful math.
+                out.push_str(&math(body, 0));
+                return input.len();
+            }
+        }
+        // Some models omit the math delimiters, e.g. "9.8 m/s^2".
+        if let Some(power) = s.strip_prefix('^') {
+            let digits = power.strip_prefix(['-', '+', '−']).unwrap_or(power);
+            let count = digits.bytes().take_while(u8::is_ascii_digit).count();
+            if !end && count == digits.len() {
+                break;
+            }
+            if count != 0 {
+                let rest = &digits[count..];
+                out.push_str(&script(
+                    &power[..power.len() - rest.len()].replace('-', "−"),
+                    true,
+                ));
+                s = rest;
+                continue;
+            }
+        }
+        if s.starts_with(r"\\") {
+            out.push_str(r"\\");
+            s = &s[2..];
+            continue;
+        }
+        if first == '\\' || s.starts_with("_{") || s.starts_with("^{") {
+            let mut rest = s;
+            let part = atom(&mut rest, 0);
+            if !end && (part.is_none() || rest.is_empty()) {
+                break;
+            }
+            if let Some(part) = part {
+                if part == " " {
+                    out.push(' ');
+                } else {
+                    out.push_str(part.trim_matches(' '));
+                }
+                s = rest;
+                continue;
+            }
+        }
+        out.push(first);
+        s = &s[first.len_utf8()..];
+    }
+    input.len() - s.len()
+}
+
+fn math(mut s: &str, depth: usize) -> String {
+    if depth >= 24 {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    while !s.is_empty() {
+        let before = s;
+        let ch = s.chars().next().unwrap();
+        match ch {
+            '\\' | '^' | '_' | '{' => {
+                if let Some(part) = atom(&mut s, depth) {
+                    out.push_str(&part);
+                    continue;
+                }
+                // Don't repeatedly parse nested malformed arguments.
+                out.push_str(before);
+                break;
+            }
+            '=' | '<' | '>' | '≈' | '×' | '·' | '±' | '≤' | '≥' => {
+                out.push(' ');
+                out.push(ch);
+                out.push(' ');
+            }
+            '-' | '−' | '+' => {
+                let sign = if ch == '+' { '+' } else { '−' };
+                let left = out.trim_end();
+                if left.is_empty()
+                    || left.ends_with([
+                        '(', '[', '=', '≈', '±', '·', '×', '/', '<', '>', '≤', '≥', ',', '−', '+',
+                    ])
+                {
+                    out.push(sign);
+                } else {
+                    out.push(' ');
+                    out.push(sign);
+                    out.push(' ');
+                }
+            }
+            '&' => {}
+            '~' => out.push(' '),
+            _ => out.push(ch),
+        }
+        s = &before[ch.len_utf8()..];
+    }
+    out.trim()
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Take a balanced argument. A missing brace may just be in the next SSE token.
+fn group<'a>(s: &mut &'a str) -> Option<&'a str> {
+    let body = s.strip_prefix('{')?;
+    let mut level = 1;
+    let mut escaped = false;
+    for (i, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '{' => level += 1,
+            '}' => {
+                level -= 1;
+                if level == 0 {
+                    *s = &body[i + 1..];
+                    return Some(&body[..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn argument(s: &mut &str, depth: usize) -> Option<String> {
+    *s = s.trim_start();
+    atom(s, depth + 1)
+}
+
+fn atom(s: &mut &str, depth: usize) -> Option<String> {
+    if depth >= 24 {
+        return None;
+    }
+    let ch = s.chars().next()?;
+    if ch == '{' {
+        return Some(math(group(s)?, depth + 1));
+    }
+    *s = &s[ch.len_utf8()..];
+    if matches!(ch, '_' | '^') {
+        let arg = argument(s, depth)?;
+        return Some(script(&arg, ch == '^'));
+    }
+    if ch != '\\' {
+        return Some(ch.into());
+    }
+    let n = s.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if n == 0 {
+        let c = s.chars().next()?;
+        *s = &s[c.len_utf8()..];
+        return Some(match c {
+            ',' | ';' | ':' | ' ' => " ".into(),
+            '!' => String::new(),
+            '\\' => "\n".into(),
+            '$' | '%' | '#' | '&' | '_' | '{' | '}' => c.into(),
+            _ => format!("\\{c}"),
+        });
+    }
+    let name = &s[..n];
+    *s = &s[n..];
+    match name {
+        "text" | "textrm" | "textnormal" | "textbf" | "textit" | "mbox" | "operatorname" => {
+            *s = s.trim_start();
+            Some(group(s)?.replace("\\%", "%").replace("\\ ", " "))
+        }
+        "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathcal" | "boldsymbol" | "boxed" => {
+            argument(s, depth)
+        }
+        "frac" | "dfrac" | "tfrac" => {
+            let num = argument(s, depth)?;
+            let den = argument(s, depth)?;
+            let wrap = |v: String| {
+                if v.chars().count() == 1 || v.parse::<f64>().is_ok() {
+                    v
+                } else {
+                    format!("({v})")
+                }
+            };
+            Some(match (num.as_str(), den.as_str()) {
+                ("1", "2") => "½".into(),
+                ("1", "3") => "⅓".into(),
+                ("2", "3") => "⅔".into(),
+                ("1", "4") => "¼".into(),
+                ("3", "4") => "¾".into(),
+                _ => format!("{}/{}", wrap(num), wrap(den)),
+            })
+        }
+        "sqrt" => {
+            let mut index = String::new();
+            if let Some(body) = s.strip_prefix('[') {
+                let (degree, rest) = body.split_once(']')?;
+                *s = rest;
+                index = script(degree, true);
+            }
+            let arg = argument(s, depth)?;
+            Some(if arg.chars().count() == 1 || arg.parse::<u64>().is_ok() {
+                format!("{index}√{arg}")
+            } else {
+                format!("{index}√({arg})")
+            })
+        }
+        "vec" | "hat" | "bar" | "overline" | "dot" | "ddot" => {
+            Some(format!("{name}({})", argument(s, depth)?))
+        }
+        "begin" | "end" => {
+            let env = group(s)?;
+            Some(match env {
+                "aligned" | "align" | "align*" | "equation" | "equation*" | "gathered" => {
+                    String::new()
+                }
+                _ => format!("\\{name}{{{env}}}"),
+            })
+        }
+        "Delta" | "nabla" | "partial" if depth == 0 => {
+            *s = s.trim_start_matches(' ');
+            Some(symbol(name)?.into())
+        }
+        _ => Some(match symbol(name) {
+            Some(value) => value.into(),
+            None => format!("\\{name}"),
+        }),
+    }
+}
+
+fn script(value: &str, upper: bool) -> String {
+    if upper && value == "°" {
+        return "°".into();
+    }
+    let (normal, raised) = if upper {
+        (
+            "0123456789+−=()abcdefghijklmnoprstuvwxyz",
+            "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ",
+        )
+    } else {
+        (
+            "0123456789+−=()aehijklmnoprstuvx",
+            "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ",
+        )
+    };
+    let converted: Option<String> = value
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| {
+            normal
+                .chars()
+                .zip(raised.chars())
+                .find_map(|(a, b)| (a == c).then_some(b))
+        })
+        .collect();
+    converted.unwrap_or_else(|| {
+        if upper {
+            format!("^({value})")
+        } else {
+            format!("[{value}]")
+        }
+    })
+}
+
+#[rustfmt::skip]
+fn symbol(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "left" | "right" | "big" | "Big" | "displaystyle" | "textstyle" | "limits" | "nonumber" => "",
+        "quad" | "qquad" | "thinspace" | "enspace" => " ",
+        "cdot" | "cdotp" => " · ", "times" => " × ", "div" => " ÷ ",
+        "pm" => " ± ", "mp" => " ∓ ", "approx" => " ≈ ", "simeq" => " ≃ ",
+        "equiv" => " ≡ ", "neq" | "ne" => " ≠ ", "leq" | "le" => " ≤ ", "geq" | "ge" => " ≥ ",
+        "to" | "rightarrow" => " → ", "Rightarrow" | "implies" => " ⇒ ", "leftarrow" => " ← ",
+        "leftrightarrow" => " ↔ ", "Leftrightarrow" | "iff" => " ⇔ ", "propto" => " ∝ ",
+        "in" => " ∈ ", "notin" => " ∉ ", "cup" => " ∪ ", "cap" => " ∩ ", "subseteq" => " ⊆ ",
+        "infty" => "∞", "sum" => "∑", "prod" => "∏", "int" => "∫", "partial" => "∂", "nabla" => "∇",
+        "circ" | "degree" => "°", "angle" => "∠", "perp" => "⊥", "parallel" => "∥",
+        "ldots" | "cdots" | "dots" => "…", "vert" | "lvert" | "rvert" => "|",
+        "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ", "epsilon" | "varepsilon" => "ε",
+        "zeta" => "ζ", "eta" => "η", "theta" | "vartheta" => "θ", "iota" => "ι", "kappa" => "κ",
+        "lambda" => "λ", "mu" => "μ", "nu" => "ν", "xi" => "ξ", "pi" => "π", "rho" => "ρ",
+        "sigma" => "σ", "tau" => "τ", "upsilon" => "υ", "phi" | "varphi" => "φ", "chi" => "χ",
+        "psi" => "ψ", "omega" => "ω", "Gamma" => "Γ", "Delta" => "Δ", "Theta" => "Θ",
+        "Lambda" => "Λ", "Xi" => "Ξ", "Pi" => "Π", "Sigma" => "Σ", "Phi" => "Φ",
+        "Psi" => "Ψ", "Omega" => "Ω", "ell" => "ℓ", "hbar" => "ℏ",
+        "sin" => "sin", "cos" => "cos", "tan" => "tan", "cot" => "cot", "log" => "log",
+        "ln" => "ln", "lim" => "lim", "exp" => "exp", "max" => "max", "min" => "min",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub const PHYSICS: &str = r"**C. −200 J**
+
+At terminal velocity, net force is zero, so air resistance force equals weight: $F_{\text{air}} = mg$. Work done by air resistance is negative as it opposes displacement: $W = -F_{\text{air}} \cdot d = -mgd$.
+
+$W = -(4.0\,\text{kg})(9.8\,\text{m/s}^2)(5.0\,\text{m}) \approx -196\,\text{J} \approx -200\,\text{J}$";
+    pub const DISPLAY: &str = "C. −200 J
+
+At terminal velocity, net force is zero, so air resistance force equals weight: Fₐᵢᵣ = mg. Work done by air resistance is negative as it opposes displacement:
+W = −Fₐᵢᵣ · d = −mgd.
+
+W = −(4.0 kg)(9.8 m/s²)(5.0 m) ≈ −196 J ≈ −200 J";
+
+    fn check(source: &str, expected: &str) {
+        assert_eq!(AnswerText::default().push(source, true), expected);
+        let mut formatter = AnswerText::default();
+        let mut streamed = String::new();
+        for c in source.chars() {
+            streamed.push_str(&formatter.push(&c.to_string(), false));
+            assert!(expected.starts_with(&streamed), "{streamed:?}");
+        }
+        streamed.push_str(&formatter.push("", true));
+        assert_eq!(streamed, expected);
+        assert!(!formatter.pending());
+    }
+
+    #[test]
+    fn physics_answer_has_clean_units_and_scripts_at_every_token_boundary() {
+        check(PHYSICS, DISPLAY);
+        check(r"Hız: \(v_0=9.8\,\mathrm{m/s^2}\)", "Hız: v₀ = 9.8 m/s²");
+        check(
+            r"F_{\text{air}} \cdot d \approx 10^-12 J",
+            "Fₐᵢᵣ · d ≈ 10⁻¹² J",
+        );
+    }
+
+    #[test]
+    fn math_preserves_grouping_and_common_symbols() {
+        check(
+            r"\[\boxed{x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}}\]",
+            "x = (−b ± √(b² − 4ac))/(2a)",
+        );
+        check(r"$$E_k=\tfrac{1}{2}mv^2$$", "Eₖ = ½mv²");
+        check(
+            r"$\theta = 60^\circ,\quad \Delta t \leq 2\times10^{-3}\,\text{s}$",
+            "θ = 60°, Δt ≤ 2 × 10⁻³ s",
+        );
+        check(r"$x_{12}^{n+1} + F_{\text{drag}}$", "x₁₂ⁿ⁺¹ + F[drag]");
+        check(
+            r"$$\begin{aligned}a&=1\\b&=2\end{aligned}$$",
+            "a = 1\nb = 2",
+        );
+    }
+
+    #[test]
+    fn preserve_prices_literal_code_and_non_math_text() {
+        check("Maliyet: $5 to $10.", "Maliyet: $5 to $10.");
+        check(
+            r"Bir `price_usd = '$5'` örneği.",
+            "Bir price_usd = '$5' örneği.",
+        );
+        check("```rust\nlet a_b = x ^ 2;\n```", "let a_b = x ^ 2;");
+        for text in [
+            r"C:\Examples\notes.txt",
+            r"\\server\folder",
+            "A_B: Çözüm 你好 • 2 × 5 = 10",
+            "2 * 3",
+            "€4.50",
+        ] {
+            check(text, text);
+        }
+    }
+
+    #[test]
+    fn stream_flushes_partial_answers_without_rewriting_visible_text() {
+        let mut text = AnswerText::default();
+        assert_eq!(text.push("Hız: $v_", false), "Hız");
+        assert_eq!(text.push("0 = 5\\,", false), "");
+        assert_eq!(text.push("\\text{m/s}", true), ": v₀ = 5 m/s");
+        assert!(!text.pending());
+        let deep = format!("${}x{}$", "{".repeat(2000), "}".repeat(2000));
+        assert!(text.push(&deep, true).contains('x'));
+    }
+}

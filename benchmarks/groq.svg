@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="474" viewBox="0 0 1080 474" role="img">
+<title>Solve  /  Live Groq requests</title><desc>Milliseconds from mouse release  /  4 of 5 completed. The light segment shows time after first text.</desc>
+<rect width="100%" height="100%" fill="#0b1321"/>
+<g font-family="Segoe UI,Helvetica,Arial,sans-serif">
+<text x="36.00" y="53" font-size="30" fill="#f2f6ff" font-weight="700" text-anchor="start">Solve  /  Live Groq requests</text>
+<text x="36.00" y="88" font-size="19" fill="#aebed4" font-weight="400" text-anchor="start">Milliseconds from mouse release  /  4 of 5 completed. The light segment shows time after first text.</text>
+<path d="M156.00 153 L156.00 409" stroke="#26344a" stroke-width="1"/>
+<text x="156.00" y="439" font-size="17" fill="#aebed4" font-weight="400" text-anchor="middle">0</text>
+<path d="M270.40 153 L270.40 409" stroke="#26344a" stroke-width="1"/>
+<text x="270.40" y="439" font-size="17" fill="#aebed4" font-weight="400" text-anchor="middle">120</text>
+<path d="M384.80 153 L384.80 409" stroke="#26344a" stroke-width="1"/>
+<text x="384.80" y="439" font-size="17" fill="#aebed4" font-weight="400" text-anchor="middle">240</text>
+<path d="M499.20 153 L499.20 409" stroke="#26344a" stroke-width="1"/>
+<text x="499.20" y="439" font-size="17" fill="#aebed4" font-weight="400" text-anchor="middle">360</text>
+<path d="M613.60 153 L613.60 409" stroke="#26344a" stroke-width="1"/>
+<text x="613.60" y="439" font-size="17" fill="#aebed4" font-weight="400" text-anchor="middle">480</text>
+<path d="M728.00 153 L728.00 409" stroke="#26344a" stroke-width="1"/>
+<text x="728.00" y="439" font-size="17" fill="#aebed4" font-weight="400" text-anchor="middle">600</text>
+<text x="36.00" y="135" font-size="15" fill="#aebed4" font-weight="700" text-anchor="start">ATTEMPT</text>
+<text x="887.00" y="135" font-size="15" fill="#aebed4" font-weight="700" text-anchor="end">FIRST TEXT</text>
+<text x="1040.00" y="135" font-size="15" fill="#aebed4" font-weight="700" text-anchor="end">END</text>
+<text x="36.00" y="191" font-size="20" fill="#f2f6ff" font-weight="600" text-anchor="start">#01</text>
+<path d="M156.00 184 L664.38 184" stroke="#378aff" stroke-width="16"/>
+<path d="M664.38 184 L680.41 184" stroke="#91deff" stroke-width="16"/>
+<text x="887.00" y="191" font-size="21" fill="#f2f6ff" font-weight="400" text-anchor="end">533.27</text>
+<text x="1040.00" y="191" font-size="21" fill="#91deff" font-weight="700" text-anchor="end">550.08</text>
+<text x="36.00" y="241" font-size="20" fill="#f2f6ff" font-weight="600" text-anchor="start">#02</text>
+<path d="M156.00 234 L664.51 234" stroke="#378aff" stroke-width="16"/>
+<path d="M664.51 234 L679.86 234" stroke="#91deff" stroke-width="16"/>
+<text x="887.00" y="241" font-size="21" fill="#f2f6ff" font-weight="400" text-anchor="end">533.41</text>
+<text x="1040.00" y="241" font-size="21" fill="#91deff" font-weight="700" text-anchor="end">549.50</text>
+<text x="36.00" y="291" font-size="20" fill="#f2f6ff" font-weight="600" text-anchor="start">#03</text>
+<path d="M156.00 284 L315.22 284" stroke="#ffc280" stroke-width="4"/>
+<circle cx="315.22" cy="284" r="6" fill="#ffc280"/>
+<text x="887.00" y="291" font-size="20" fill="#ffc280" font-weight="400" text-anchor="end">Error</text>
+<text x="1040.00" y="291" font-size="21" fill="#ffc280" font-weight="700" text-anchor="end">167.02</text>
+<text x="36.00" y="341" font-size="20" fill="#f2f6ff" font-weight="600" text-anchor="start">#04</text>
+<path d="M156.00 334 L648.11 334" stroke="#378aff" stroke-width="16"/>
+<path d="M648.11 334 L664.18 334" stroke="#91deff" stroke-width="16"/>
+<text x="887.00" y="341" font-size="21" fill="#f2f6ff" font-weight="400" text-anchor="end">516.20</text>
+<text x="1040.00" y="341" font-size="21" fill="#91deff" font-weight="700" text-anchor="end">533.06</text>
+<text x="36.00" y="391" font-size="20" fill="#f2f6ff" font-weight="600" text-anchor="start">#05</text>
+<path d="M156.00 384 L520.44 384" stroke="#378aff" stroke-width="16"/>
+<path d="M520.44 384 L536.60 384" stroke="#91deff" stroke-width="16"/>
+<text x="887.00" y="391" font-size="21" fill="#f2f6ff" font-weight="400" text-anchor="end">382.28</text>
+<text x="1040.00" y="391" font-size="21" fill="#91deff" font-weight="700" text-anchor="end">399.23</text>
+</g>
+</svg>

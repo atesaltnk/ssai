@@ -1,0 +1,103 @@
+![SSAI — Screenshot Assistant](.github/readme-cover.png)
+
+# SSAI
+
+**Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose **Solve**, **Explain**, **Brief info**, or **Read text**. The last option works offline, even when the text in a window or image cannot be selected.
+
+SSAI is a native Windows tray app written in Rust. The **857.5 KiB** portable executable includes the interface and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+
+**[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
+
+<p align="center">
+  <img src="docs/selection.png" width="620" alt="Selecting the equation 5x + 7 = 32 and choosing Solve from the toolbar">
+</p>
+
+## Get started
+
+1. **Open `ssai.exe`** on 64-bit Windows 10 (version 1703 or later) or Windows 11. The app opens Settings on first use. No installer is required. The release is unsigned; compare its SHA-256 with the [published checksum](https://github.com/atesaltnk/ssai/releases/download/v0.7.3/SHA256SUMS.txt) before running it.
+2. **Choose how to work.** For offline OCR, leave the key field empty and choose **Save & capture**. For AI, get an [OpenRouter key](https://openrouter.ai/settings/keys) or a [Groq key](https://console.groq.com/keys), paste it into Settings and check the selected provider. Groq requires confirmation that your organization is on the [Free plan](https://console.groq.com/settings/billing/plans).
+3. **Set your shortcut and answer language.** Click the shortcut and press a new combination or a function key such as <kbd>F8</kbd>. The default language follows the selection. Choose **Save & close** to leave SSAI in the notification area.
+4. **Capture an area.** Press the shortcut and drag with the left mouse button. Release to show the toolbar. Click an action or press its number. Drag again to change the crop. Right-click or press <kbd>Esc</kbd> to cancel.
+
+| Key | Action | What you get | Processing |
+| :---: | --- | --- | --- |
+| `1` | **Solve** | Answer first, with up to two short steps if needed | Cloud |
+| `2` | **Explain** | The main idea and why it matters | Cloud |
+| `3` | **Brief info** | A one-sentence summary | Cloud |
+| `4` | **Read text** | Selectable text in the original language | Windows OCR |
+
+The AI prompts request up to 50, 35 and 16 words of prose respectively. Models can vary in length and accuracy. Verify important answers and check OCR for misread symbols.
+
+<p align="center">
+  <img src="docs/settings.png" width="48%" alt="Settings with a configurable shortcut, language and provider">
+  <img src="docs/answer.png" width="48%" alt="A synthetic Solve result showing x equals 5 and two short steps">
+</p>
+
+**Working with an answer.** Resize from any edge, select a passage, or use **Copy answer** for the full result. Common math expressions become [selectable Unicode](docs/math.png), including subscripts and units such as m/s². Code and OCR stay literal. **Stop** ends local streaming; **Retry** (<kbd>Ctrl</kbd> + <kbd>R</kbd>) makes a new request.
+
+**Tray controls.** Close the window to return to the tray. Click the tray icon to open Settings, or right-click for **Capture area**, **Settings**, and **Quit SSAI**. Running the executable again opens Settings in the existing instance.
+
+## Benchmarks
+
+On one Windows 10 PC, the configured app reached a responsive tray in **39.25 ms** at the median. After mouse release, local OCR text appeared in **66.18 ms**. With Groq, the first answer text appeared in **524.73 ms** and the complete answer in **541.28 ms** across four completed requests. **One of five live attempts failed.**
+
+| From → to | Median | Observed range | Samples |
+| --- | ---: | ---: | ---: |
+| Process launch → responsive tray | 39.25 ms | 34.32–140.97 ms | 21 |
+| Mouse release → toolbar | 16.20 ms | 15.99–16.98 ms | 21 |
+| Mouse release → complete OCR text | 66.18 ms | 65.88–99.56 ms | 21 |
+| Mouse release → first AI text | 524.73 ms | 382.28–533.41 ms | 4 of 5 |
+| Mouse release → complete AI answer | 541.28 ms | 399.23–550.08 ms | 4 of 5 |
+| **Solve** → first AI text | 508.20 ms | 366.40–516.83 ms | 4 of 5 |
+
+![Five Groq attempts with first text, completion and one error shown individually](benchmarks/groq.svg)
+
+The test selected a **336 × 100 px** equation and invoked the action immediately after the toolbar appeared. Add your own decision time when using the app. Presentation timings include Windows compositor synchronization. Startup used repeated launches with normal OS caches. The median working set at tray readiness was **8.21 MiB**.
+
+These numbers describe one machine, a short prompt and one network session. Four completed streams yielded three literal `x=5` matches after removing spaces. The test measures delivery time; it does not grade the math. OpenRouter was not measured.
+
+**[Full methodology, local chart and reproduction steps](benchmarks/README.md)** · [Every sample](benchmarks/data) · [Summary CSV](benchmarks/summary.csv) · [Rust harness](src/ui/benchmark.rs)
+
+## Privacy and data flow
+
+| Step | What happens |
+| --- | --- |
+| Capture | SSAI freezes the desktop in memory on demand. The blue overlay is drawn in a separate buffer. Only the original selected pixels go into the crop, with the long edge capped at 1,800 px. |
+| Read text | Windows OCR processes the crop on the device using an installed recognition language. This action needs no API key or internet connection. |
+| Solve, Explain, Brief info | SSAI sends the crop as a PNG, the task and language instructions over HTTPS to the selected provider. Its key authenticates the request. **Save & send** submits a pending crop if a key was missing. |
+| Image request fails | Some failures offer an editable OCR preview. **Send text only** sends the reviewed text and prompt in a separate request. **Retry image** resends the crop. |
+| Storage | Windows Credential Manager holds separate `SSAI/OpenRouter` and `SSAI/Groq` entries. `%LOCALAPPDATA%\SSAI\settings.json` contains the shortcut, language and provider. SSAI writes no screenshot or answer history. Windows manages the clipboard. |
+
+Avoid capturing secrets or private conversations. Stopping a stream cannot recall an upload. Review [OpenRouter's data policy](https://openrouter.ai/docs/guides/privacy/data-collection) or [Groq's data controls](https://console.groq.com/docs/your-data) before using cloud actions. To delete a key, select its provider, click **×** inside the key field and save.
+
+### Free plans and limits
+
+- **OpenRouter** uses `particle-ai/particle-1:free`, `google/gemma-4-26b-a4b-it:free` and `openrouter/free` for images. Text-only retries use `openrouter/free`. There is no paid model fallback.
+- **Groq** uses `qwen/qwen3.8-27b`. SSAI relies on your Free plan confirmation and cannot verify billing from a key. A paid organization can incur charges. Check the plan again if the account changes.
+- SSAI never switches providers automatically. A **429** indicates a rate limit. Wait for quota to reset. For OCR errors, check Windows language packs and crop closer to the text. Protected windows or video may appear blank.
+
+## Build from source
+
+Use stable Rust with the `x86_64-pc-windows-msvc` toolchain, Visual Studio C++ Build Tools and the Windows SDK. The application uses Win32, GDI/GDI+, WinHTTP and Windows Runtime OCR. The release statically links the Visual C++ runtime.
+
+```powershell
+git clone https://github.com/atesaltnk/ssai.git
+cd ssai
+cargo fmt --all -- --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+.\scripts\release.ps1
+```
+
+The [release script](scripts/release.ps1) remaps build paths and prints the SHA-256 of `target\x86_64-pc-windows-msvc\release\ssai.exe`. For a local build, `cargo build --release --locked` also works. Quit SSAI before replacing a running copy.
+
+Default tests use synthetic images, simulated streams and a loopback HTTP server. The [benchmark instructions](benchmarks/README.md#reproduce-the-measurements) separate offline tests from requests that consume provider quota. Avoid running all ignored tests together.
+
+| Source | Responsibility |
+| --- | --- |
+| [UI](src/ui.rs) · [Panel](src/panel.rs) · [Drawing](src/paint.rs) | Window lifecycle, global shortcut, tray, DPI-aware layout and rendering |
+| [Capture](src/capture.rs) · [OCR](src/ocr.rs) | Desktop buffers, selection geometry and local recognition |
+| [AI](src/ai.rs) · [Formatting](src/answer.rs) | PNG encoding, provider requests, streamed responses and math |
+| [Settings](src/settings.rs) | Preferences and Windows Credential Manager |
+
+The [interface guide](DESIGN.md) documents the layout and assets. All interface previews in this repository use synthetic examples.

@@ -1,0 +1,14 @@
+metric,unit,n,min,median,mean,p95,max
+Launch to tray,ms,21,34.318,39.248,45.700,62.983,140.967
+Release to toolbar,ms,21,15.986,16.203,16.296,16.824,16.981
+Release to OCR panel,ms,21,49.265,49.459,51.097,66.022,66.363
+Release to OCR text,ms,21,65.882,66.176,69.349,82.806,99.558
+Read text to OCR text,ms,21,49.421,49.980,53.053,66.638,83.249
+Working set at startup,MiB,21,8.184,8.207,8.208,8.230,8.234
+Private commit at startup,MiB,21,1.609,1.629,1.631,1.668,1.668
+Release to Solve panel,ms,5,33.207,49.909,43.476,,50.261
+Release to first AI text,ms,4,382.284,524.734,491.289,,533.406
+Release to full AI text,ms,4,399.227,541.281,507.966,,550.076
+Solve to first AI text,ms,4,366.395,508.204,474.907,,516.826
+Solve to full AI text,ms,4,383.338,524.841,491.584,,533.316
+First to full AI text,ms,4,16.094,16.835,16.677,,16.943

@@ -1,0 +1,7 @@
+# Keep the distributed Windows executable independent of a separately
+# installed Visual C++ runtime. Host-side build tools use the normal runtime.
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

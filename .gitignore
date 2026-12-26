@@ -1,0 +1,28 @@
+/target/
+*.exe
+*.pdb
+*.dmp
+*.log
+*.tmp
+
+# Local preferences, credentials and exports
+settings.json
+credentials*.json
+secrets.*
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+/captures/
+/previews/
+
+# Workspace tools
+/AGENTS.md
+/.impeccable/
+/.vscode/
+/.idea/
+/.vs/
+__pycache__/
+Thumbs.db
+Desktop.ini

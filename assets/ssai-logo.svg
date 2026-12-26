@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-10 -10 282 116" width="282" height="116" role="img" aria-label="SSAI">
+  <title>SSAI</title>
+  <defs>
+    <path id="s" d="M36.1 0H15.8C6 0 0 5.4 0 14.4C0 22.3 4.7 27 13.6 28.3L21.5 29.5C25 30 26.5 31.5 26.5 34.2C26.5 37 24.5 38.6 20.7 38.6H1V48H21.3C31.1 48 37.1 42.6 37.1 33.6C37.1 25.7 32.4 21 23.5 19.7L15.6 18.5C12.1 18 10.6 16.5 10.6 13.8C10.6 11 12.6 9.4 16.4 9.4H36.1Z"/>
+  </defs>
+  <image href="ssai.png" x="-10" y="-10" width="116" height="116"/>
+  <g transform="translate(120 24)" fill="#FFFFFF">
+    <use href="#s"/>
+    <use href="#s" x="43"/>
+    <path transform="translate(83 0)" fill-rule="evenodd" d="M0 48L17 0H30L47 48H36L32.8 38H14.2L11 48ZM17 29H30L23.5 9Z"/>
+    <path d="M135 0H145.5V48H135Z"/>
+  </g>
+</svg>
