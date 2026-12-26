@@ -79,7 +79,7 @@ class Figure:
         return lambda v: left + v / limit * (right - left)
 
     def save(self, path):
-        path.write_text("\n".join(self.tags + ["</g>", "</svg>", ""]), encoding="utf-8")
+        path.write_text("\n".join(self.tags + ["</g>", "</svg>", ""]), encoding="utf-8", newline="\n")
 
 
 def local_figure(path, rows):
