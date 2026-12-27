@@ -119,12 +119,36 @@ impl Provider {
     }
 }
 
-#[derive(Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Length {
+    Minimal,
+    #[default]
+    Balanced,
+    Detailed,
+}
+
+impl Length {
+    pub const ALL: [Self; 3] = [Self::Minimal, Self::Balanced, Self::Detailed];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "Minimal",
+            Self::Balanced => "Balanced",
+            Self::Detailed => "Detailed",
+        }
+    }
+}
+
+pub const PROMPT_LIMIT: usize = 2048;
+
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
     pub shortcut: Shortcut,
     pub language: usize,
     pub provider: Provider,
+    pub length: Length,
+    pub translate_to: usize,
+    pub custom_prompt: String,
 }
 
 fn path() -> Option<PathBuf> {
@@ -135,11 +159,29 @@ fn path() -> Option<PathBuf> {
     )
 }
 impl Settings {
+    pub fn translation_language(&self) -> &'static str {
+        let index = if self.translate_to == 0 {
+            self.language.max(1)
+        } else {
+            self.translate_to
+        };
+        LANGUAGES[index]
+    }
+
     pub fn load() -> Self {
         path()
             .and_then(|p| fs::read(p).ok())
             .and_then(|v| serde_json::from_slice::<Self>(&v).ok())
             .filter(|s| s.shortcut.usable() && s.language < LANGUAGES.len())
+            .map(|mut s| {
+                if s.translate_to >= LANGUAGES.len() {
+                    s.translate_to = 0;
+                }
+                if s.custom_prompt.encode_utf16().count() > PROMPT_LIMIT {
+                    s.custom_prompt.clear();
+                }
+                s
+            })
             .unwrap_or_default()
     }
 
@@ -255,6 +297,13 @@ mod tests {
         let mut s: Settings =
             serde_json::from_str(r#"{"shortcut":{"modifiers":2,"key":65},"language":2}"#).unwrap();
         assert_eq!(s.provider, Provider::OpenRouter);
+        assert_eq!(s.length, Length::Balanced);
+        assert_eq!(s.translation_language(), "Türkçe");
+        assert_eq!(Settings::default().translation_language(), "English");
+        s.translate_to = 3;
+        s.length = Length::Detailed;
+        s.custom_prompt = "Extract the dates.".into();
+        assert_eq!(s.translation_language(), "Deutsch");
         assert_eq!(s.shortcut.label(), "Ctrl + A");
         assert_eq!(LANGUAGES[s.language], "Türkçe");
         s.provider = Provider::Groq;

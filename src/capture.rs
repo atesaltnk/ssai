@@ -18,8 +18,6 @@ pub struct Crop {
 const ITEM_WIDTH: i32 = 110;
 const ITEM_HEIGHT: i32 = 42;
 const MENU_PAD: i32 = 6;
-const MENU_WIDTH: i32 = ITEM_WIDTH * ACTIONS.len() as i32 + 2 * MENU_PAD;
-const MENU_HEIGHT: i32 = ITEM_HEIGHT + 2 * MENU_PAD;
 const SELECTION_ALPHA: u8 = 48;
 
 pub fn monitor(x: i32, y: i32) -> (R, u32) {
@@ -200,21 +198,46 @@ impl Screen {
             }
         }
     }
+    fn columns(&self) -> i32 {
+        [6, 3, 2, 1]
+            .into_iter()
+            .find(|n| px(ITEM_WIDTH * n + 4 * MENU_PAD, self.dpi) <= self.work.w)
+            .unwrap_or(1)
+    }
+    pub fn step(&mut self, back: bool, vertical: bool) {
+        let count = ACTIONS.len();
+        let stride = if vertical {
+            self.columns() as usize % count
+        } else {
+            1
+        };
+        self.selected = Some(match self.selected {
+            None if back => count - 1,
+            None => 0,
+            Some(i) if back => (i + count - stride) % count,
+            Some(i) => (i + stride) % count,
+        });
+    }
     pub fn menu(&self) -> R {
         let d = self.dpi;
+        let cols = self.columns();
         beside(
             self.area.unwrap_or_default(),
             self.work.inset(px(6, d)),
-            px(MENU_WIDTH, d),
-            px(MENU_HEIGHT, d),
+            px(ITEM_WIDTH * cols + 2 * MENU_PAD, d),
+            px(
+                ITEM_HEIGHT * (ACTIONS.len() as i32 / cols) + 2 * MENU_PAD,
+                d,
+            ),
             px(12, d),
         )
     }
     fn item(&self, id: usize) -> R {
         let bar = self.menu();
+        let cols = self.columns();
         r(
-            MENU_PAD + id as i32 * ITEM_WIDTH,
-            MENU_PAD,
+            MENU_PAD + id as i32 % cols * ITEM_WIDTH,
+            MENU_PAD + id as i32 / cols * ITEM_HEIGHT,
             ITEM_WIDTH,
             ITEM_HEIGHT,
         )
@@ -225,7 +248,7 @@ impl Screen {
         if !self.ready() {
             return None;
         }
-        (0..4).find(|&i| self.item(i).has(x, y))
+        (0..ACTIONS.len()).find(|&i| self.item(i).has(x, y))
     }
 
     pub unsafe fn crop(&self) -> Option<Crop> {
@@ -314,6 +337,8 @@ pub fn icon(action: Action) -> Icon {
         Action::Explain => Icon::Explain,
         Action::Brief => Icon::Brief,
         Action::Read => Icon::Read,
+        Action::Translate => Icon::Globe,
+        Action::Custom => Icon::Pencil,
     }
 }
 
@@ -366,6 +391,39 @@ mod tests {
             beside(r(-250, 900, 200, 100), work, 452, 54, 12),
             r(-452, 834, 452, 54)
         );
+    }
+    #[test]
+    fn six_actions_wrap_and_remain_reachable() {
+        let mut screen = unsafe {
+            let dc = GetDC(null_mut());
+            let sample = Screen::fixture(dc);
+            ReleaseDC(null_mut(), dc);
+            sample
+        };
+        screen.area = Some(r(10, 10, 120, 30));
+        for dpi in [96, 120, 144, 192] {
+            screen.dpi = dpi;
+            for (width, columns) in [(900, 6), (620, 3), (280, 2), (200, 1)] {
+                screen.work = r(0, 0, width, 540).scale(dpi);
+                let bar = screen.menu();
+                assert_eq!(bar.inside(screen.work), bar);
+                assert_eq!(screen.columns(), columns);
+                screen.selected = None;
+                screen.step(true, false);
+                assert_eq!(screen.selected, Some(5));
+                for id in 0..ACTIONS.len() {
+                    let a = screen.item(id);
+                    assert_eq!(a.inside(bar), a);
+                    assert_eq!(screen.hit(a.x + a.w / 2, a.y + a.h / 2), Some(id));
+                    screen.step(false, false);
+                    assert_eq!(screen.selected, Some(id));
+                }
+                screen.step(false, true);
+                assert_eq!(screen.selected, Some((5 + columns as usize) % 6));
+                screen.step(true, true);
+                assert_eq!(screen.selected, Some(5));
+            }
+        }
     }
     #[test]
     fn crop_includes_only_the_selected_pixels() {

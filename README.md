@@ -2,9 +2,9 @@
 
 # SSAI
 
-**Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose **Solve**, **Explain**, **Brief info**, or **Read text**. The last option works offline, even when the text in a window or image cannot be selected.
+**Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose a task. Ask follow-up questions, translate the selection or give SSAI your own instructions. **Read text** works offline, even when the text in a window or image cannot be selected.
 
-SSAI is a native Windows tray app written in Rust. The **857.5 KiB** portable executable includes the interface and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+SSAI is a native Windows tray app written in Rust. The **917.5 KiB** portable x64 build of v0.8.0 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
 
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
@@ -14,32 +14,47 @@ SSAI is a native Windows tray app written in Rust. The **857.5 KiB** portable ex
 
 ## Get started
 
-1. **Open `ssai.exe`** on 64-bit Windows 10 (version 1703 or later) or Windows 11. The app opens Settings on first use. No installer is required. The release is unsigned; compare its SHA-256 with the [published checksum](https://github.com/atesaltnk/ssai/releases/download/v0.7.3/SHA256SUMS.txt) before running it.
+1. **Open `ssai.exe`** on 64-bit Windows 10 (version 1703 or later) or Windows 11. The app opens Settings on first use. No installer is required. The release is unsigned; compare its SHA-256 with the [checksum for your release](https://github.com/atesaltnk/ssai/releases) before running it.
 2. **Choose how to work.** For offline OCR, leave the key field empty and choose **Save & capture**. For AI, get an [OpenRouter key](https://openrouter.ai/settings/keys) or a [Groq key](https://console.groq.com/keys), paste it into Settings and check the selected provider. Groq requires confirmation that your organization is on the [Free plan](https://console.groq.com/settings/billing/plans).
 3. **Set your shortcut and answer language.** Click the shortcut and press a new combination or a function key such as <kbd>F8</kbd>. The default language follows the selection. Choose **Save & close** to leave SSAI in the notification area.
-4. **Capture an area.** Press the shortcut and drag with the left mouse button. Release to show the toolbar. Click an action or press its number. Drag again to change the crop. Right-click or press <kbd>Esc</kbd> to cancel.
+4. **Capture an area.** Press the shortcut and drag with the left mouse button. Release to show the [six actions in the toolbar](docs/selection.png). Click an action or press its number. Drag again to change the crop. Right-click or press <kbd>Esc</kbd> to cancel.
 
 | Key | Action | What you get | Processing |
 | :---: | --- | --- | --- |
-| `1` | **Solve** | Answer first, with up to two short steps if needed | Cloud |
+| `1` | **Solve** | Answer first, with steps when requested | Cloud |
 | `2` | **Explain** | The main idea and why it matters | Cloud |
-| `3` | **Brief info** | A one-sentence summary | Cloud |
+| `3` | **Brief info** | A short summary | Cloud |
 | `4` | **Read text** | Selectable text in the original language | Windows OCR |
+| `5` | **Translate** | The text in your preferred language | Cloud |
+| `6` | **Custom** | An editable prompt for this selection | Cloud after confirmation |
 
-The AI prompts request up to 50, 35 and 16 words of prose respectively. Models can vary in length and accuracy. Verify important answers and check OCR for misread symbols.
+### Settings → Answers
+
+- **Answer length:** Choose **Minimal** for just the result, **Balanced** for the default short answer or **Detailed** for more explanation. Balanced asks for up to 50, 35 and 16 words of prose for Solve, Explain and Brief info respectively. Length also applies to custom answers and follow-ups. Translation always requests the full text. Models can vary in length and accuracy.
+- **Translate to:** Pick a target language or keep **Default** to use the answer language from **General**. If that setting is **Match screenshot**, the default translation target is English.
+- **Custom prompt:** Save optional instructions here, or leave the field empty. Choose **Custom** after selecting an area, edit the instructions, then click **Send prompt** or press <kbd>Ctrl</kbd> + <kbd>Enter</kbd>. Edits in the [prompt window](docs/custom.png) apply to that selection only.
 
 <p align="center">
   <img src="docs/settings.png" width="48%" alt="Settings with a configurable shortcut, language and provider">
-  <img src="docs/answer.png" width="48%" alt="A synthetic Solve result showing x equals 5 and two short steps">
+  <img src="docs/answers.png" width="48%" alt="Answer length, translation language and a saved custom prompt">
 </p>
 
-**Working with an answer.** Resize from any edge, select a passage, or use **Copy answer** for the full result. Common math expressions become [selectable Unicode](docs/math.png), including subscripts and units such as m/s². Code and OCR stay literal. **Stop** ends local streaming; **Retry** (<kbd>Ctrl</kbd> + <kbd>R</kbd>) makes a new request.
+### Working with an answer
+
+**Follow-ups.** Type a [question below an AI answer](docs/question.png) and press <kbd>Enter</kbd> or click the up arrow. Scroll up to read the conversation. Resize the [answer window](docs/answer.png) from any edge. **Copy answer** copies the latest response. **Stop** ends local streaming. **Retry** (<kbd>Ctrl</kbd> + <kbd>R</kbd>) repeats the current request. A new selection or closing the window clears the conversation.
+
+**Math.** SSAI streams [selectable Unicode](docs/math.png) and lays out standalone fractions, integrals, matrices and radicals when the answer finishes. Use **Text** to select a passage and **Math** to return to the formatted view. Wide or unsupported formulas use the text version. Code and OCR stay literal. Verify important answers and check OCR for misread symbols.
+
+<p align="center">
+  <img src="docs/follow-up.png" width="48%" alt="A follow-up asking why the solution subtracts seven">
+  <img src="docs/math-display.png" width="48%" alt="An integral with a fraction and a square root, followed by a two-by-two identity matrix">
+</p>
 
 **Tray controls.** Close the window to return to the tray. Click the tray icon to open Settings, or right-click for **Capture area**, **Settings**, and **Quit SSAI**. Running the executable again opens Settings in the existing instance.
 
 ## Benchmarks
 
-On one Windows 10 PC, the configured app reached a responsive tray in **39.25 ms** at the median. After mouse release, local OCR text appeared in **66.18 ms**. With Groq, the first answer text appeared in **524.73 ms** and the complete answer in **541.28 ms** across four completed requests. **One of five live attempts failed.**
+These measurements cover **v0.7.3** on one Windows 10 PC. The configured app reached a responsive tray in **39.25 ms** at the median. After mouse release, local OCR text appeared in **66.18 ms**. With Groq, the first answer text appeared in **524.73 ms** and the complete answer in **541.28 ms** across four completed requests. **One of five live attempts failed.**
 
 | From → to | Median | Observed range | Samples |
 | --- | ---: | ---: | ---: |
@@ -64,9 +79,10 @@ These numbers describe one machine, a short prompt and one network session. Four
 | --- | --- |
 | Capture | SSAI freezes the desktop in memory on demand. The blue overlay is drawn in a separate buffer. Only the original selected pixels go into the crop, with the long edge capped at 1,800 px. |
 | Read text | Windows OCR processes the crop on the device using an installed recognition language. This action needs no API key or internet connection. |
-| Solve, Explain, Brief info | SSAI sends the crop as a PNG, the task and language instructions over HTTPS to the selected provider. Its key authenticates the request. **Save & send** submits a pending crop if a key was missing. |
+| Solve, Explain, Brief info, Translate, Custom | SSAI sends the crop as a PNG with the task and instructions over HTTPS to the selected provider. Only Custom includes your custom instructions. **Save & send** submits a pending request if a key was missing. |
 | Image request fails | Some failures offer an editable OCR preview. **Send text only** sends the reviewed text and prompt in a separate request. **Retry image** resends the crop. |
-| Storage | Windows Credential Manager holds separate `SSAI/OpenRouter` and `SSAI/Groq` entries. `%LOCALAPPDATA%\SSAI\settings.json` contains the shortcut, language and provider. SSAI writes no screenshot or answer history. Windows manages the clipboard. |
+| Follow-up | Each request resends the original crop or the reviewed text, the task, the first response, up to five recent exchanges and the new question to the same provider. Text-only conversations stay text-only. Switching providers requires a new request and does not transfer conversation history. |
+| Storage | Windows Credential Manager holds separate `SSAI/OpenRouter` and `SSAI/Groq` entries. `%LOCALAPPDATA%\SSAI\settings.json` contains preferences and the optional saved prompt as plain text. Keep secrets out of that prompt. SSAI keeps the current selection and conversation in memory only. Windows manages the clipboard. |
 
 Avoid capturing secrets or private conversations. Stopping a stream cannot recall an upload. Review [OpenRouter's data policy](https://openrouter.ai/docs/guides/privacy/data-collection) or [Groq's data controls](https://console.groq.com/docs/your-data) before using cloud actions. To delete a key, select its provider, click **×** inside the key field and save.
 
@@ -97,7 +113,7 @@ Default tests use synthetic images, simulated streams and a loopback HTTP server
 | --- | --- |
 | [UI](src/ui.rs) · [Panel](src/panel.rs) · [Drawing](src/paint.rs) | Window lifecycle, global shortcut, tray, DPI-aware layout and rendering |
 | [Capture](src/capture.rs) · [OCR](src/ocr.rs) | Desktop buffers, selection geometry and local recognition |
-| [AI](src/ai.rs) · [Formatting](src/answer.rs) | PNG encoding, provider requests, streamed responses and math |
+| [AI](src/ai.rs) · [Formatting](src/answer.rs) · [Math layout](src/answer/layout.rs) | PNG encoding, provider requests, conversation context, streamed responses and math |
 | [Settings](src/settings.rs) | Preferences and Windows Credential Manager |
 
 The [interface guide](DESIGN.md) documents the layout and assets. All interface previews in this repository use synthetic examples.

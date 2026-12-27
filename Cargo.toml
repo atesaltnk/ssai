@@ -1,6 +1,6 @@
 [package]
 name = "ssai"
-version = "0.7.3"
+version = "0.8.0"
 edition = "2021"
 description = "SSAI · Screenshot assistant"
 repository = "https://github.com/atesaltnk/ssai"

@@ -80,7 +80,7 @@ impl App {
         SelectObject(dc, old);
         ReleaseDC(self.text, dc);
         self.scroll.page = ((area.bottom - area.top) / metrics.tmHeight.max(1)).max(1);
-        if self.view.editing || self.view.answer.is_empty() {
+        if self.view.editing || !self.view.has_output() {
             self.scroll.hot = false;
             self.scroll.grab = None;
             self.scroll.wheel = 0;
@@ -88,7 +88,7 @@ impl App {
     }
 
     fn has_output(&self) -> bool {
-        !self.view.editing && !self.view.answer.is_empty()
+        !self.view.editing && self.view.has_output()
     }
 
     unsafe fn first_line(&self) -> i32 {
@@ -98,6 +98,15 @@ impl App {
     unsafe fn thumb(&self) -> Option<Thumb> {
         if !self.has_output() {
             return None;
+        }
+        if self.view.pretty {
+            return Thumb::new(
+                self.view.scroll_gutter(),
+                self.view.dpi,
+                self.view.answer_rect().h,
+                self.math.height(),
+                self.math.offset,
+            );
         }
         Thumb::new(
             self.view.scroll_gutter(),
@@ -138,7 +147,17 @@ impl App {
             && dirty.bottom <= a.bottom()
     }
 
-    unsafe fn scroll_to(&self, first: i32, last: i32) {
+    pub(super) unsafe fn scroll_math(&mut self, top: i32) {
+        let area = self.view.answer_rect();
+        self.math.offset = top.clamp(0, (self.math.height() - area.h).max(0));
+        redraw(self.panel);
+    }
+
+    unsafe fn scroll_to(&mut self, first: i32, last: i32) {
+        if self.view.pretty {
+            self.scroll_math(first);
+            return;
+        }
         let change = first.clamp(0, last) - self.first_line();
         if change != 0 {
             SendMessageW(self.text, EM_LINESCROLL, 0, change as _);
@@ -168,7 +187,11 @@ impl App {
                 self.scroll.wheel -= delta * lines.min(self.scroll.page as u32) as i32;
                 let by = self.scroll.wheel / WHEEL_DELTA as i32;
                 self.scroll.wheel %= WHEEL_DELTA as i32;
-                self.scroll_to(self.first_line() + by, thumb.last);
+                if self.view.pretty {
+                    self.scroll_math(self.math.offset + by * px(24, self.view.dpi));
+                } else {
+                    self.scroll_to(self.first_line() + by, thumb.last);
+                }
                 return true;
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if track.has(x, y) => {
@@ -181,7 +204,14 @@ impl App {
                     self.invalidate_scroll();
                 } else {
                     let direction = if y < thumb.top { -1 } else { 1 };
-                    self.scroll_to(self.first_line() + direction * self.scroll.page, thumb.last);
+                    if self.view.pretty {
+                        self.scroll_math(self.math.offset + direction * track.h);
+                    } else {
+                        self.scroll_to(
+                            self.first_line() + direction * self.scroll.page,
+                            thumb.last,
+                        );
+                    }
                 }
                 return true;
             }

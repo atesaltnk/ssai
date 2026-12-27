@@ -1,9 +1,43 @@
 //! Convert common model math to selectable text. Only incomplete markup waits
 //! for another token; text already shown in the native EDIT never moves.
+pub mod layout;
+
+#[derive(Debug)]
+pub struct Formula {
+    pub range: std::ops::Range<usize>,
+    pub source: String,
+}
+
+impl Formula {
+    /// Leave inline fractions and radicals in the surrounding sentence.
+    /// Include a trailing period in the display so it never gets a line of its own.
+    pub fn standalone(&mut self, text: &str) -> bool {
+        let Some(before) = text.get(..self.range.start) else {
+            return false;
+        };
+        let Some(after) = text.get(self.range.end..) else {
+            return false;
+        };
+        let prefix = before.rsplit('\n').next().unwrap_or("").trim();
+        if !prefix.is_empty() && !prefix.ends_with(':') {
+            return false;
+        }
+        let suffix = after.split('\n').next().unwrap_or("").trim();
+        if matches!(suffix, "." | "," | ";") {
+            self.source.push_str(suffix);
+            self.range.end += after.find(suffix).unwrap() + suffix.len();
+            true
+        } else {
+            suffix.is_empty()
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct AnswerText {
     pending: String,
+    written: usize,
+    pub formulas: Vec<Formula>,
 }
 
 impl AnswerText {
@@ -16,13 +50,26 @@ impl AnswerText {
         let mut output = String::new();
         // A malformed delimiter must not hold an unbounded response.
         let end = finished || self.pending.len() >= 8192;
-        let used = prose(&self.pending, end, &mut output);
+        let used = prose(
+            &self.pending,
+            end,
+            &mut output,
+            self.written,
+            &mut self.formulas,
+        );
+        self.written += output.len();
         self.pending.drain(..used);
         output
     }
 }
 
-fn prose(input: &str, end: bool, out: &mut String) -> usize {
+fn prose(
+    input: &str,
+    end: bool,
+    out: &mut String,
+    base: usize,
+    formulas: &mut Vec<Formula>,
+) -> usize {
     let mut s = input;
     while !s.is_empty() {
         let plain = s
@@ -59,7 +106,7 @@ fn prose(input: &str, end: bool, out: &mut String) -> usize {
         if let Some(body) = s.strip_prefix("**") {
             if let Some((bold, rest)) = body.split_once("**") {
                 if !bold.is_empty() && bold.trim() == bold {
-                    prose(bold, true, out);
+                    prose(bold, true, out, base, formulas);
                     s = rest;
                     continue;
                 }
@@ -103,6 +150,7 @@ fn prose(input: &str, end: bool, out: &mut String) -> usize {
                     } else {
                         out.push_str(&s[..s.len() - candidate.len()]);
                     }
+                    record(formulas, base + out.len(), formula, &rendered);
                     out.push_str(&rendered);
                     s = &body[pos + close.len()..];
                     continue;
@@ -137,6 +185,26 @@ fn prose(input: &str, end: bool, out: &mut String) -> usize {
             s = &s[2..];
             continue;
         }
+        // Models sometimes omit the delimiters around a definite integral.
+        // Keep both limits and the integrand in one expression in that case.
+        if first == '\\'
+            && [r"\int", r"\iint", r"\iiint", r"\oint"].iter().any(|cmd| {
+                s.strip_prefix(cmd)
+                    .is_some_and(|tail| tail.starts_with(['_', '^']))
+            })
+        {
+            let line = &s[..s.find(['\r', '\n']).unwrap_or(s.len())];
+            if !end && line.len() == s.len() {
+                break;
+            }
+            if !line.contains(['`', '$']) && !line.contains(r"\[") && !line.contains(r"\(") {
+                let rendered = math(line, 0);
+                record(formulas, base + out.len(), line, &rendered);
+                out.push_str(&rendered);
+                s = &s[line.len()..];
+                continue;
+            }
+        }
         if first == '\\' || s.starts_with("_{") || s.starts_with("^{") {
             let mut rest = s;
             let part = atom(&mut rest, 0);
@@ -147,6 +215,12 @@ fn prose(input: &str, end: bool, out: &mut String) -> usize {
                 if part == " " {
                     out.push(' ');
                 } else {
+                    record(
+                        formulas,
+                        base + out.len(),
+                        &s[..s.len() - rest.len()],
+                        part.trim_matches(' '),
+                    );
                     out.push_str(part.trim_matches(' '));
                 }
                 s = rest;
@@ -157,6 +231,44 @@ fn prose(input: &str, end: bool, out: &mut String) -> usize {
         s = &s[first.len_utf8()..];
     }
     input.len() - s.len()
+}
+
+fn record(formulas: &mut Vec<Formula>, start: usize, source: &str, plain: &str) {
+    if !plain.is_empty()
+        && source.len() <= 2048
+        && formulas.len() < 32
+        && [
+            r"\frac", r"\dfrac", r"\tfrac", r"\sqrt", r"\int", r"\iint", r"\iiint", r"\oint",
+            r"\begin{",
+        ]
+        .iter()
+        .any(|s| source.contains(s))
+    {
+        formulas.push(Formula {
+            range: start..start + plain.len(),
+            source: source.into(),
+        });
+    }
+}
+
+fn matrix_rows<'a>(s: &mut &'a str, env: &str) -> Option<Vec<Vec<&'a str>>> {
+    let end = format!("\\end{{{env}}}");
+    let (body, tail) = s.split_once(&end)?;
+    let rows: Vec<Vec<_>> = body
+        .trim()
+        .trim_end_matches(r"\\")
+        .split(r"\\")
+        .map(|row| row.split('&').map(str::trim).collect())
+        .collect();
+    *s = tail;
+    Some(rows)
+}
+
+fn matrix(env: &str) -> bool {
+    matches!(
+        env,
+        "matrix" | "bmatrix" | "pmatrix" | "vmatrix" | "Vmatrix" | "Bmatrix" | "smallmatrix"
+    )
 }
 
 fn math(mut s: &str, depth: usize) -> String {
@@ -317,6 +429,27 @@ fn atom(s: &mut &str, depth: usize) -> Option<String> {
         }
         "begin" | "end" => {
             let env = group(s)?;
+            if name == "begin" && matrix(env) {
+                let rows = matrix_rows(s, env)?;
+                let rows = rows
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|cell| math(cell, depth + 1))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let (left, right) = match env {
+                    "pmatrix" => ("(", ")"),
+                    "vmatrix" => ("|", "|"),
+                    "Vmatrix" => ("‖", "‖"),
+                    "Bmatrix" => ("{", "}"),
+                    _ => ("[", "]"),
+                };
+                return Some(format!("{left}{rows}{right}"));
+            }
             Some(match env {
                 "aligned" | "align" | "align*" | "equation" | "equation*" | "gathered" => {
                     String::new()
@@ -380,7 +513,8 @@ fn symbol(command: &str) -> Option<&'static str> {
         "to" | "rightarrow" => " → ", "Rightarrow" | "implies" => " ⇒ ", "leftarrow" => " ← ",
         "leftrightarrow" => " ↔ ", "Leftrightarrow" | "iff" => " ⇔ ", "propto" => " ∝ ",
         "in" => " ∈ ", "notin" => " ∉ ", "cup" => " ∪ ", "cap" => " ∩ ", "subseteq" => " ⊆ ",
-        "infty" => "∞", "sum" => "∑", "prod" => "∏", "int" => "∫", "partial" => "∂", "nabla" => "∇",
+        "infty" => "∞", "sum" => "∑", "prod" => "∏", "int" => "∫", "iint" => "∬",
+        "iiint" => "∭", "oint" => "∮", "partial" => "∂", "nabla" => "∇",
         "circ" | "degree" => "°", "angle" => "∠", "perp" => "⊥", "parallel" => "∥",
         "ldots" | "cdots" | "dots" => "…", "vert" | "lvert" | "rvert" => "|",
         "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ", "epsilon" | "varepsilon" => "ε",
@@ -451,6 +585,40 @@ W = −(4.0 kg)(9.8 m/s²)(5.0 m) ≈ −196 J ≈ −200 J";
             r"$$\begin{aligned}a&=1\\b&=2\end{aligned}$$",
             "a = 1\nb = 2",
         );
+    }
+
+    #[test]
+    fn display_formulas_keep_their_unicode_offsets_across_stream_boundaries() {
+        let mut stream = AnswerText::default();
+        let source = r"Δ: \[\int_0^1 \frac{1}{\sqrt{x}}\,dx=2\] and $\begin{pmatrix}1&2\\3&4\end{pmatrix}$ then `\sqrt{z}`.";
+        let mut rendered = String::new();
+        for ch in source.chars() {
+            rendered.push_str(&stream.push(&ch.to_string(), false));
+        }
+        rendered.push_str(&stream.push("", true));
+        assert_eq!(stream.formulas.len(), 2);
+        assert!(rendered[stream.formulas[0].range.clone()].contains("∫₀¹"));
+        assert_eq!(&rendered[stream.formulas[1].range.clone()], "(1, 2; 3, 4)");
+        assert!(rendered.ends_with(r"then \sqrt{z}."));
+        check(
+            r"\begin{bmatrix}a & \sqrt{b}\\-1 & \frac{3}{4}\end{bmatrix}",
+            "[a, √b; −1, ¾]",
+        );
+        check(r"$\sqrt[3]{x+1}$", "³√(x + 1)");
+        check(r"\int_0^1 x^2\,dx=\frac{1}{3}", "∫₀¹ x² dx = ⅓");
+    }
+
+    #[test]
+    fn keep_inline_expressions_in_the_sentence_and_display_equations_separately() {
+        let mut stream = AnswerText::default();
+        let answer = stream.push(
+            "Use $\\frac{1}{2}$ of the total.\n\\[\\iint_D x\\,dy\\,dx\\].\n\\[\\sqrt[3]{27}=3\\]",
+            true,
+        );
+        stream.formulas.retain_mut(|f| f.standalone(&answer));
+        assert_eq!(stream.formulas.len(), 2);
+        assert_eq!(&answer[stream.formulas[0].range.clone()], "∬[D] x dy dx.");
+        assert_eq!(&answer[stream.formulas[1].range.clone()], "³√27 = 3");
     }
 
     #[test]

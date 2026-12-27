@@ -46,10 +46,16 @@ struct App {
     overlay: HWND,
     key: HWND,
     text: HWND,
+    template: HWND,
+    prompt: HWND,
+    query: HWND,
+    conversation: ai::Conversation,
+    answer_start: usize,
+    math: crate::answer::layout::Page,
     scroll: scroll::Scrollbar,
     icons: ShellIcons,
     taskbar: u32,
-    fonts: Option<(u32, [Font; 2])>,
+    fonts: Option<(u32, [Font; 3])>,
     view: Panel,
     settings: Settings,
     registered: Option<i32>,
@@ -181,6 +187,17 @@ unsafe fn field_text(hwnd: HWND) -> String {
     let mut buf = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
     let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as _);
     String::from_utf16_lossy(&buf[..n as usize])
+}
+unsafe fn selection_range(hwnd: HWND) -> (usize, isize) {
+    // EM_GETSEL's packed return value is limited to 16-bit positions.
+    let (mut start, mut end) = (0u32, 0u32);
+    SendMessageW(
+        hwnd,
+        EM_GETSEL,
+        (&mut start as *mut u32) as _,
+        (&mut end as *mut u32) as _,
+    );
+    (start as _, end as _)
 }
 unsafe fn register(hwnd: HWND, id: i32, key: Shortcut) -> bool {
     RegisterHotKey(hwnd, id, key.modifiers | MOD_NOREPEAT, key.key) != 0
@@ -341,13 +358,22 @@ impl App {
         };
         let key = edit(ES_PASSWORD | ES_AUTOHSCROLL, 10);
         let text = edit(ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 11);
-        if key.is_null() || text.is_null() {
+        let template = edit(ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 12);
+        let prompt = edit(ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 13);
+        let query = edit(ES_AUTOHSCROLL, 14);
+        if [key, text, template, prompt, query]
+            .iter()
+            .any(|h| h.is_null())
+        {
             return Err("Could not create Windows text controls.");
         }
         let icons = ShellIcons::install(panel, GetDpiForWindow(panel))
             .ok_or("Could not load the SSAI icons.")?;
         SendMessageW(key, EM_SETLIMITTEXT, 512, 0);
         SendMessageW(text, EM_SETLIMITTEXT, 1_048_576, 0);
+        for hwnd in [template, prompt, query] {
+            SendMessageW(hwnd, EM_SETLIMITTEXT, settings::PROMPT_LIMIT, 0);
+        }
         if SetWindowSubclass(text, Some(scroll::edit_proc), 1, 0) == 0 {
             return Err("Could not initialize text scrolling.");
         }
@@ -357,11 +383,17 @@ impl App {
             overlay,
             key,
             text,
+            template,
+            prompt,
+            query,
+            conversation: Default::default(),
+            answer_start: 0,
+            math: Default::default(),
             scroll: scroll::Scrollbar::default(),
             icons,
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
             fonts: None,
-            view: Panel::new(settings),
+            view: Panel::new(settings.clone()),
             settings,
             registered: None,
             screen: None,
@@ -454,8 +486,18 @@ impl App {
         }
         let dpi = self.view.dpi;
         if self.fonts.as_ref().is_none_or(|(old, _)| *old != dpi) {
-            let fonts = [Font::new(16, false, dpi), Font::new(18, false, dpi)];
-            for (hwnd, font) in [self.key, self.text].into_iter().zip(&fonts) {
+            let fonts = [
+                Font::new(16, false, dpi),
+                Font::new(18, false, dpi),
+                Font::new(15, false, dpi),
+            ];
+            for (hwnd, font) in [
+                (self.key, &fonts[0]),
+                (self.text, &fonts[1]),
+                (self.prompt, &fonts[0]),
+                (self.template, &fonts[2]),
+                (self.query, &fonts[2]),
+            ] {
                 SendMessageW(hwnd, WM_SETFONT, font.0 as usize, 0);
                 SendMessageW(
                     hwnd,
@@ -467,7 +509,26 @@ impl App {
             self.fonts = Some((dpi, fonts));
         }
         let output = self.view.answer_rect();
-        for (hwnd, a) in [(self.key, self.view.place(KEY_FIELD)), (self.text, output)] {
+        let query = self.view.rect(Button::Query);
+        let query = r(
+            query.x + px(12, dpi),
+            query.y + px(11, dpi),
+            query.w - px(18, dpi),
+            px(21, dpi),
+        );
+        for (hwnd, a) in [
+            (self.key, self.view.place(KEY_FIELD)),
+            (self.text, output),
+            (
+                self.template,
+                self.view.rect(Button::Template).inset(px(10, dpi)),
+            ),
+            (
+                self.prompt,
+                self.view.rect(Button::Prompt).inset(px(10, dpi)),
+            ),
+            (self.query, query),
+        ] {
             SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -479,22 +540,48 @@ impl App {
             );
         }
         self.measure_scroll_page();
+        if self.view.pretty && !self.view.editing {
+            let dc = GetDC(self.panel);
+            self.math.prepare(
+                &Canvas { dc, dpi },
+                output.w,
+                || self.conversation.transcript(),
+                &self.view.answer,
+            );
+            ReleaseDC(self.panel, dc);
+            self.math.offset = self.math.offset.min((self.math.height() - output.h).max(0));
+        }
         self.visibility();
     }
     unsafe fn key_visibility(&self) {
         // The panel draws the empty or saved-key hint. The native edit
         // control never contains a stored credential.
         let show = self.view.editing
+            && !self.view.answers
             && self.view.language_cursor.is_none()
             && (self.view.has_key || self.view.focus == Some(Button::Key));
         ShowWindow(self.key, if show { SW_SHOWNA } else { SW_HIDE });
+        let template =
+            self.view.editing && self.view.answers && self.view.language_cursor.is_none();
+        ShowWindow(self.template, if template { SW_SHOWNA } else { SW_HIDE });
+        ShowWindow(
+            self.prompt,
+            if !self.view.editing && self.view.composing {
+                SW_SHOWNA
+            } else {
+                SW_HIDE
+            },
+        );
+        let query =
+            self.view.can_ask() && (self.view.focus == Some(Button::Query) || self.view.has_query);
+        ShowWindow(self.query, if query { SW_SHOWNA } else { SW_HIDE });
     }
     unsafe fn visibility(&self) {
         let edit = self.view.editing;
         self.key_visibility();
         ShowWindow(
             self.text,
-            if !edit && !self.view.answer.is_empty() {
+            if !edit && !self.view.pretty && self.view.has_output() {
                 SW_SHOWNA
             } else {
                 SW_HIDE
@@ -618,7 +705,9 @@ impl App {
         }
         self.view.reset_focus();
         self.view.editing = true;
-        self.view.draft = self.settings;
+        self.view.answers = false;
+        self.view.draft = self.settings.clone();
+        SetWindowTextW(self.template, wide(&self.settings.custom_prompt).as_ptr());
         self.load_provider(self.settings.provider);
         if self.registered.is_none() {
             self.view.error = KEY_CONFLICT.into();
@@ -689,7 +778,7 @@ impl App {
     unsafe fn return_to_answer(&mut self) {
         let switching = self.view.editing;
         self.view.editing = false;
-        self.view.draft = self.settings;
+        self.view.draft = self.settings.clone();
         self.view.reset_focus();
         self.view.needs_key = false;
         SetWindowTextW(self.key, w!(""));
@@ -703,7 +792,7 @@ impl App {
         let key = field_text(self.key);
         let value = key.trim();
         self.validate_key(value)?;
-        let draft = self.view.draft;
+        let draft = self.view.draft.clone();
         let replace = self.registered.is_none() || self.settings.shortcut != draft.shortcut;
         let new_id = if self.registered == Some(1) { 2 } else { 1 };
         if replace && !register(self.panel, new_id, draft.shortcut) {
@@ -741,8 +830,22 @@ impl App {
         SetWindowTextW(self.text, w!(""));
         self.job = None;
         self.crop = None;
-        self.view = Panel::new(self.settings);
+        self.clear_conversation();
+        self.view = Panel::new(self.settings.clone());
         self.scroll = scroll::Scrollbar::default();
+    }
+    unsafe fn clear_conversation(&mut self) {
+        self.conversation = Default::default();
+        self.answer_start = 0;
+        self.view.has_history = false;
+        self.math = Default::default();
+        self.view.has_query = false;
+        self.view.composing = false;
+        self.view.math_available = false;
+        self.view.pretty = false;
+        for hwnd in [self.prompt, self.query, self.template] {
+            SetWindowTextW(hwnd, w!(""));
+        }
     }
     unsafe fn start_capture(&mut self) {
         if self.screen.is_some() {
@@ -827,8 +930,10 @@ impl App {
             return;
         };
         self.job = None;
+        self.clear_conversation();
         self.crop = Some(Arc::new(crop));
         self.view.action = Some(action);
+        self.view.needs_key = false;
         self.view.result_provider = self.settings.provider;
         self.view.preview = false;
         self.view.text_only = None;
@@ -837,16 +942,46 @@ impl App {
         self.view.busy = false;
         self.view.copied = false;
         self.view.editing = false;
+        self.view.composing = action == Action::Custom;
         SetWindowTextW(self.text, w!(""));
         self.view.reset_focus();
         self.show_panel(Some(anchor));
-        self.request();
+        if self.view.composing {
+            SetWindowTextW(self.prompt, wide(&self.settings.custom_prompt).as_ptr());
+            self.focus(Some(Button::Prompt));
+            SendMessageW(self.prompt, EM_SETSEL, 0, -1);
+        } else {
+            self.request();
+        }
+    }
+    unsafe fn confirm_destination(&mut self, action: Action, provider: Provider) -> bool {
+        if self.view.result_provider != provider {
+            // A provider change can retry the selection, never export a conversation.
+            let prompt = field_text(self.prompt);
+            self.clear_conversation();
+            self.view.answer.clear();
+            self.view.failure.clear();
+            self.view.preview = false;
+            SetWindowTextW(self.text, w!(""));
+            self.view.result_provider = provider;
+            if action == Action::Custom {
+                SetWindowTextW(self.prompt, wide(&prompt).as_ptr());
+                self.view.composing = true;
+                self.return_to_answer();
+                self.focus(Some(Button::Prompt));
+                return false;
+            }
+        }
+        true
     }
     unsafe fn request(&mut self) {
         let (Some(action), Some(crop)) = (self.view.action, self.crop.clone()) else {
             return;
         };
         let provider = self.settings.provider;
+        if !self.confirm_destination(action, provider) {
+            return;
+        }
         let key = if action == Action::Read {
             String::new()
         } else {
@@ -866,13 +1001,15 @@ impl App {
         self.view.busy = true;
         self.view.copied = false;
         self.view.preview = false;
+        self.view.math_available = false;
+        self.view.pretty = false;
+        self.math = Default::default();
         SendMessageW(self.text, EM_SETREADONLY, 1, 0);
-        SetWindowTextW(self.text, w!(""));
+        self.prepare_transcript();
         self.job = match ai::start(
             self.panel as _,
             crop,
-            action,
-            LANGUAGES[self.settings.language],
+            ai::Task::new(action, &self.settings, &self.conversation),
             provider,
             key,
             self.view.text_only.clone(),
@@ -885,6 +1022,34 @@ impl App {
             }
         };
         self.move_controls();
+    }
+    unsafe fn prepare_transcript(&mut self) {
+        let history = self
+            .conversation
+            .transcript()
+            .replace('\r', "")
+            .replace('\n', "\r\n");
+        SetWindowTextW(self.text, wide(&history).as_ptr());
+        self.answer_start = GetWindowTextLengthW(self.text) as usize;
+        self.view.has_history = self.answer_start > 0;
+        if self.answer_start > 0 {
+            SendMessageW(
+                self.text,
+                EM_SETSEL,
+                self.answer_start,
+                self.answer_start as _,
+            );
+            SendMessageW(self.text, EM_SCROLLCARET, 0, 0);
+        }
+    }
+    unsafe fn show_latest_answer(&self) {
+        if self.answer_start == 0 || self.view.editing || self.view.pretty {
+            return;
+        }
+        // Include the question and a blank line above the reply on a long thread.
+        let line = SendMessageW(self.text, EM_LINEFROMCHAR, self.answer_start, 0);
+        let first = SendMessageW(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(self.text, EM_LINESCROLL, 0, (line - 2).max(0) - first);
     }
     unsafe fn replies(&mut self) {
         let Some(job) = &mut self.job else { return };
@@ -905,7 +1070,12 @@ impl App {
                 Event::Done => complete = true,
                 Event::Error(e) => {
                     self.view.failure = e;
-                    if let Some(text) = &self.view.text_only {
+                    if let Some(text) = self
+                        .view
+                        .text_only
+                        .as_ref()
+                        .filter(|_| self.conversation.question.is_empty())
+                    {
                         if self.view.answer.is_empty()
                             && update.is_empty()
                             && !job.display.pending()
@@ -919,24 +1089,52 @@ impl App {
                 }
             }
         }
-        if !self.view.preview && self.view.action != Some(Action::Read) {
+        if !self.view.preview
+            && self.view.action != Some(Action::Read)
+            && !(self.view.action == Some(Action::Translate)
+                && self.conversation.question.is_empty())
+        {
             update = job.display.push(&update, complete);
         }
         if update.is_empty() && !complete {
             return;
         }
         let first = self.view.answer.is_empty();
+        let formulas = if complete && self.view.failure.is_empty() {
+            std::mem::take(&mut job.display.formulas)
+        } else {
+            Vec::new()
+        };
         if !update.is_empty() {
             self.append(&update);
+        }
+        if !formulas.is_empty() {
+            self.math = Default::default();
+            self.math.formulas = formulas;
+            self.math
+                .formulas
+                .retain_mut(|f| f.standalone(&self.view.answer));
+            self.view.math_available = !self.math.formulas.is_empty();
+            // Avoid taking a selection or scroll position away from an active reader.
+            let (from, to) = selection_range(self.text);
+            self.view.pretty = self.view.math_available
+                && from == to as usize
+                && (self.answer_start > 0
+                    || SendMessageW(self.text, EM_GETFIRSTVISIBLELINE, 0, 0) == 0);
         }
         if complete {
             self.view.busy = false;
             self.job = None;
             self.move_controls();
         } else if first {
-            self.visibility();
+            self.move_controls();
         }
         if complete || first {
+            if self.view.has_history
+                && selection_range(self.text) == (self.answer_start, self.answer_start as _)
+            {
+                self.show_latest_answer();
+            }
             redraw(self.panel);
         }
     }
@@ -948,14 +1146,7 @@ impl App {
             self.view.copied = false;
             redraw(self.panel);
         }
-        let mut start = 0u32;
-        let mut end = 0u32;
-        SendMessageW(
-            self.text,
-            EM_GETSEL,
-            (&mut start as *mut u32) as _,
-            (&mut end as *mut u32) as _,
-        );
+        let (start, end) = selection_range(self.text);
         let first_line = SendMessageW(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         let out = update.replace(['\r', '\0'], "").replace('\n', "\r\n");
         SendMessageW(self.text, WM_SETREDRAW, 0, 0);
@@ -966,11 +1157,11 @@ impl App {
             -1,
         );
         SendMessageW(self.text, EM_REPLACESEL, 0, wide(&out).as_ptr() as _);
-        SendMessageW(self.text, EM_SETSEL, start as _, end as _);
+        SendMessageW(self.text, EM_SETSEL, start, end);
         let now = SendMessageW(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         SendMessageW(self.text, EM_LINESCROLL, 0, first_line - now);
         SendMessageW(self.text, WM_SETREDRAW, 1, 0);
-        if self.view.editing {
+        if self.view.editing || self.view.pretty {
             ShowWindow(self.text, SW_HIDE);
         }
         redraw(self.text);
@@ -985,6 +1176,9 @@ impl App {
         let target = match b {
             Some(Button::Key) => self.key,
             Some(Button::Text) => self.text,
+            Some(Button::Template) => self.template,
+            Some(Button::Prompt) => self.prompt,
+            Some(Button::Query) => self.query,
             _ => self.panel,
         };
         SetFocus(target);
@@ -1002,6 +1196,46 @@ impl App {
         self.view.recording = false;
         self.view.error.clear();
         match b {
+            General | Answers => {
+                self.view.answers = b == Answers;
+                self.focus(Some(b));
+            }
+            ChooseLength(length) => {
+                self.view.draft.length = length;
+                self.focus(Some(b));
+            }
+            MathMode => {
+                self.view.pretty = !self.view.pretty;
+                self.focus(Some(MathMode));
+                self.move_controls();
+                self.show_latest_answer();
+            }
+            SendPrompt => {
+                if self.view.composing {
+                    let prompt = field_text(self.prompt);
+                    if prompt.trim().is_empty() {
+                        self.view.error = "Enter a prompt.".into();
+                        self.focus(Some(Prompt));
+                    } else {
+                        self.conversation.custom = prompt.trim().into();
+                        self.view.composing = false;
+                        self.view.result_provider = self.settings.provider;
+                        self.request();
+                    }
+                }
+            }
+            Send => {
+                if self.view.can_ask() && !self.view.busy && self.job.is_none() {
+                    let question = field_text(self.query);
+                    if !question.trim().is_empty() {
+                        self.conversation
+                            .ask(question.trim().into(), &self.view.answer);
+                        self.view.has_query = false;
+                        SetWindowTextW(self.query, w!(""));
+                        self.request();
+                    }
+                }
+            }
             Close => self.hide(),
             Minimize => {
                 ShowWindow(self.panel, SW_MINIMIZE);
@@ -1013,11 +1247,15 @@ impl App {
                 self.focus(Some(Record));
             }
             Language => {
-                self.view.language_cursor = Some(self.view.draft.language);
+                self.view.language_cursor = Some(self.view.language_index());
                 self.focus(Some(Language));
             }
             LanguageItem(index) => {
-                self.view.draft.language = index;
+                if self.view.answers {
+                    self.view.draft.translate_to = index;
+                } else {
+                    self.view.draft.language = index;
+                }
                 self.dismiss_languages();
                 self.focus(Some(Language));
             }
@@ -1072,7 +1310,7 @@ impl App {
                     self.view.error = fallback.into();
                 }
             }
-            Key | Text => self.focus(Some(b)),
+            Key | Text | Template | Prompt | Query => self.focus(Some(b)),
             Clear => {
                 SetWindowTextW(self.key, w!(""));
                 self.view.has_key = false;
@@ -1100,17 +1338,10 @@ impl App {
             Settings => self.show_settings(),
             Copy => {
                 if !self.view.answer.is_empty() {
-                    let mut start = 0u32;
-                    let mut end = 0u32;
-                    SendMessageW(
-                        self.text,
-                        EM_GETSEL,
-                        (&mut start as *mut u32) as _,
-                        (&mut end as *mut u32) as _,
-                    );
-                    SendMessageW(self.text, EM_SETSEL, 0, -1);
+                    let (start, end) = selection_range(self.text);
+                    SendMessageW(self.text, EM_SETSEL, self.answer_start, -1);
                     SendMessageW(self.text, WM_COPY, 0, 0);
-                    SendMessageW(self.text, EM_SETSEL, start as _, end as _);
+                    SendMessageW(self.text, EM_SETSEL, start, end);
                     self.view.copied = true;
                     SetTimer(self.panel, 1, 1500, None);
                 }
@@ -1139,21 +1370,19 @@ impl App {
         if let Some(s) = &mut self.screen {
             match vk {
                 VK_ESCAPE => self.cancel(),
-                VK_LEFT | VK_RIGHT | VK_TAB if s.ready() => {
-                    let back = vk == VK_LEFT || (vk == VK_TAB && GetKeyState(VK_SHIFT as i32) < 0);
-                    let pos = match s.selected {
-                        None if back => 3,
-                        None => 0,
-                        Some(i) => (i + if back { 3 } else { 1 }) % 4,
-                    };
-                    s.selected = Some(pos);
+                VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_TAB if s.ready() => {
+                    let back = matches!(vk, VK_LEFT | VK_UP)
+                        || (vk == VK_TAB && GetKeyState(VK_SHIFT as i32) < 0);
+                    s.step(back, matches!(vk, VK_UP | VK_DOWN));
                     redraw(self.overlay);
                 }
                 VK_RETURN | VK_SPACE if s.ready() => {
                     let id = s.selected.unwrap_or(0);
                     self.select_action(ACTIONS[id]);
                 }
-                0x31..=0x34 if s.ready() => self.select_action(ACTIONS[(vk - 0x31) as usize]),
+                key if s.ready() && (0x31..0x31 + ACTIONS.len() as u16).contains(&key) => {
+                    self.select_action(ACTIONS[(key - 0x31) as usize])
+                }
                 _ => return false,
             }
             return true;
@@ -1209,6 +1438,34 @@ impl App {
             return true;
         }
         match vk {
+            VK_LEFT | VK_RIGHT if self.view.editing => {
+                use Button::*;
+                match self.view.focus {
+                    Some(General | Answers) => {
+                        self.action(if self.view.answers { General } else { Answers })
+                    }
+                    Some(ChooseLength(current)) => {
+                        let items = settings::Length::ALL;
+                        let step = if vk == VK_LEFT { items.len() - 1 } else { 1 };
+                        self.action(ChooseLength(items[(current as usize + step) % items.len()]));
+                    }
+                    _ => return false,
+                }
+            }
+            VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN | VK_HOME | VK_END
+                if self.view.pretty && !self.view.editing && GetFocus() != self.query =>
+            {
+                let page = self.view.answer_rect().h;
+                let delta = match vk {
+                    VK_HOME => -self.math.offset,
+                    VK_END => self.math.height(),
+                    VK_UP => -px(26, self.view.dpi),
+                    VK_DOWN => px(26, self.view.dpi),
+                    VK_PRIOR => -page,
+                    _ => page,
+                };
+                self.scroll_math(self.math.offset + delta);
+            }
             VK_ESCAPE => {
                 if self.view.editing && self.view.action.is_some() {
                     self.return_to_answer();
@@ -1228,6 +1485,18 @@ impl App {
                 };
                 self.focus(Some(items[next]));
             }
+            VK_RETURN if self.view.focus == Some(Button::Query) => self.action(Button::Send),
+            VK_RETURN if self.view.focus == Some(Button::Prompt) && down(VK_CONTROL) => {
+                self.action(Button::SendPrompt)
+            }
+            VK_RETURN | VK_SPACE
+                if matches!(
+                    self.view.focus,
+                    Some(Button::Query | Button::Prompt | Button::Template)
+                ) =>
+            {
+                return false
+            }
             VK_RETURN | VK_SPACE => {
                 if let Some(b) = self
                     .view
@@ -1242,14 +1511,32 @@ impl App {
                 }
             }
             0x41 if down(VK_CONTROL)
-                && matches!(self.view.focus, Some(Button::Key | Button::Text)) =>
+                && matches!(
+                    self.view.focus,
+                    Some(
+                        Button::Key
+                            | Button::Text
+                            | Button::Query
+                            | Button::Template
+                            | Button::Prompt
+                    )
+                ) =>
             {
                 SendMessageW(GetFocus(), EM_SETSEL, 0, -1);
             }
-            0x43 if down(VK_CONTROL) && !self.view.editing && GetFocus() != self.text => {
+            0x43 if down(VK_CONTROL)
+                && !self.view.editing
+                && !self.view.composing
+                && GetFocus() != self.query
+                && GetFocus() != self.text =>
+            {
                 self.action(Button::Copy)
             }
-            0x52 if down(VK_CONTROL) && !self.view.editing && !self.view.busy => {
+            0x52 if down(VK_CONTROL)
+                && !self.view.editing
+                && !self.view.composing
+                && !self.view.busy =>
+            {
                 self.action(Button::Run)
             }
             _ => return false,
@@ -1282,6 +1569,9 @@ impl App {
                     dpi: self.view.dpi,
                 };
                 self.view.draw(&c);
+                if self.view.pretty && !self.view.editing {
+                    self.math.draw(&c, self.view.answer_rect());
+                }
                 self.draw_scroll(&c);
                 BitBlt(dc, 0, 0, a.w, a.h, buf.dc, 0, 0, SRCCOPY);
             }
@@ -1453,14 +1743,32 @@ impl App {
                     EN_SETFOCUS => {
                         self.view.focus = Some(if child == self.key {
                             Button::Key
+                        } else if child == self.template {
+                            Button::Template
+                        } else if child == self.prompt {
+                            Button::Prompt
+                        } else if child == self.query {
+                            Button::Query
                         } else {
                             Button::Text
                         });
                         self.view.recording = false;
+                        self.key_visibility();
                         redraw(hwnd);
                     }
                     EN_CHANGE if child == self.key => {
                         self.key_changed();
+                    }
+                    EN_CHANGE if child == self.template => {
+                        self.view.draft.custom_prompt = field_text(child);
+                    }
+                    EN_CHANGE if child == self.query => {
+                        self.view.has_query = !field_text(child).trim().is_empty();
+                        redraw(hwnd);
+                    }
+                    EN_CHANGE if child == self.prompt && !self.view.error.is_empty() => {
+                        self.view.error.clear();
+                        redraw(hwnd);
                     }
                     EN_VSCROLL | EN_CHANGE if child == self.text => self.invalidate_scroll(),
                     _ => {}
@@ -1654,7 +1962,9 @@ mod tests {
         app.view.draw(&canvas);
         check_frame(app.panel, &buf, app.view.maximized.is_some());
         app.draw_scroll(&canvas);
-        if !app.view.answer.is_empty() {
+        if app.view.pretty && !app.view.editing {
+            app.math.draw(&canvas, app.view.answer_rect());
+        } else if app.view.has_output() && !app.view.editing {
             let mut font = LOGFONTW::default();
             let handle = SendMessageW(app.text, WM_GETFONT, 0, 0);
             assert_ne!(
@@ -1677,7 +1987,205 @@ mod tests {
             );
             RestoreDC(buf.dc, -1);
         }
+        for edit in [app.template, app.prompt, app.query] {
+            if GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
+                let mut pos = RECT::default();
+                GetWindowRect(edit, &mut pos);
+                let mut origin = POINT {
+                    x: pos.left,
+                    y: pos.top,
+                };
+                ScreenToClient(app.panel, &mut origin);
+                let field = Buffer::new(dc, pos.right - pos.left, pos.bottom - pos.top).unwrap();
+                let area = r(0, 0, field.width, field.height);
+                Canvas { dc: field.dc, dpi }.fill(area, INPUT);
+                SendMessageW(
+                    edit,
+                    WM_PRINTCLIENT,
+                    field.dc as _,
+                    (PRF_CLIENT | PRF_ERASEBKGND) as _,
+                );
+                if edit == app.query && !field_text(edit).is_empty() {
+                    let pos = SendMessageW(edit, EM_POSFROMCHAR, 0, 0);
+                    let first = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+                    assert!(
+                        field.rgb().unwrap().iter().any(|&b| b > 200),
+                        "Query text is missing at {pos:#x} (first visible: {first}, size {area:?})"
+                    );
+                }
+                BitBlt(
+                    buf.dc,
+                    origin.x,
+                    origin.y,
+                    field.width,
+                    field.height,
+                    field.dc,
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+            }
+        }
         snapshot(&buf, name);
+    }
+
+    unsafe fn check_new_actions(app: &mut App, dc: HDC) {
+        use crate::settings::Length;
+        app.view = Panel::new(Settings::default());
+        app.action(Button::Answers);
+        app.action(Button::ChooseLength(Length::Detailed));
+        app.action(Button::Language);
+        assert_eq!(
+            GetWindowLongW(app.template, GWL_STYLE) as u32 & WS_VISIBLE,
+            0
+        );
+        app.action(Button::LanguageItem(2));
+        assert_eq!(app.view.draft.language, 0);
+        assert_eq!(app.view.draft.translation_language(), "Türkçe");
+        let example = w!("Extract the key facts and list them in chronological order.");
+        SetWindowTextW(app.template, example);
+        app.message(
+            app.panel,
+            WM_COMMAND,
+            ((EN_CHANGE as usize) << 16) | 12,
+            app.template as _,
+        );
+        assert_eq!(app.view.draft.length, Length::Detailed);
+        assert!(app.view.draft.custom_prompt.starts_with("Extract"));
+        app.focus(None);
+        render_answer(app, dc, "answers");
+        for dpi in [120, 144, 192] {
+            app.view.dpi = dpi;
+            render_answer(app, dc, &format!("answers-{dpi}"));
+        }
+        app.view.dpi = 96;
+        app.action(Button::General);
+        assert_eq!(
+            GetWindowLongW(app.template, GWL_STYLE) as u32 & WS_VISIBLE,
+            0
+        );
+        app.view.editing = false;
+        app.view.action = Some(Action::Custom);
+        app.view.composing = true;
+        app.action(Button::SendPrompt);
+        assert!(!app.view.error.is_empty() && app.job.is_none());
+        SetWindowTextW(app.prompt, example);
+        app.view.error.clear();
+        render_answer(app, dc, "custom");
+        app.view.resized = Some(MIN_ANSWER);
+        render_answer(app, dc, "custom-small");
+        app.view.resized = None;
+        app.view.composing = false;
+        SendMessageW(app.text, EM_SETREADONLY, 1, 0);
+        app.view.action = Some(Action::Solve);
+        app.view.reset_focus();
+        app.prepare_transcript();
+        app.job = Some(ai::fixture_text(&[
+            r"Integrate using the substitution u = x + 1.
+\[\int_0^3 \frac{1}{\sqrt{x+1}}\,dx = 2\]
+The identity matrix leaves a vector unchanged.
+\[I = \begin{bmatrix}1 & 0\\0 & 1\end{bmatrix}\]",
+        ]));
+        app.replies();
+        assert!(app.view.pretty && app.view.math_available);
+        assert_eq!(app.math.formulas.len(), 2);
+        assert!(app.math.height() > px(120, app.view.dpi));
+        render_answer(app, dc, "math-display");
+        app.view.resized = Some(MIN_ANSWER);
+        render_answer(app, dc, "math-small");
+        app.scroll_math(i32::MAX);
+        assert!(app.math.offset > 0);
+        app.view.resized = None;
+        for dpi in [120, 144, 192] {
+            app.view.dpi = dpi;
+            render_answer(app, dc, &format!("math-display-{dpi}"));
+        }
+        app.view.dpi = 96;
+        app.action(Button::MathMode);
+        assert!(!app.view.pretty && field_text(app.text).contains("[1, 0; 0, 1]"));
+        app.clear_conversation();
+        app.view.answer.clear();
+        app.prepare_transcript();
+        app.job = Some(ai::fixture());
+        app.replies();
+        // Windows skips painting single-line edits with a hidden parent.
+        let style = GetWindowLongW(app.panel, GWL_EXSTYLE);
+        SetWindowLongW(app.panel, GWL_EXSTYLE, WS_EX_TOOLWINDOW as _);
+        SetWindowPos(
+            app.panel,
+            HWND_BOTTOM,
+            GetSystemMetrics(SM_XVIRTUALSCREEN) - 1000,
+            0,
+            520,
+            485,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+        app.focus(Some(Button::Query));
+        for ch in "Why subtract 7?".encode_utf16() {
+            SendMessageW(app.query, WM_CHAR, ch as _, 1);
+        }
+        app.message(
+            app.panel,
+            WM_COMMAND,
+            ((EN_CHANGE as usize) << 16) | 14,
+            app.query as _,
+        );
+        assert!(app.view.buttons().contains(&Button::Send));
+        render_answer(app, dc, "question");
+        // No crop or key is involved: simulate the worker's second answer.
+        assert!(app.keyboard(VK_RETURN));
+        ShowWindow(app.panel, SW_HIDE);
+        SetWindowLongW(app.panel, GWL_EXSTYLE, style);
+        assert_eq!(app.conversation.question, "Why subtract 7?");
+        app.view.answer.clear();
+        app.prepare_transcript();
+        app.job = Some(ai::fixture_text(&[
+            "Subtract 7 to isolate the term with x.",
+        ]));
+        app.replies();
+        assert!(app.answer_start > 0 && app.view.has_history);
+        let transcript = field_text(app.text);
+        assert!(transcript.starts_with("x = 5") && transcript.contains("You: Why subtract 7?"));
+        assert_eq!(
+            transcript
+                .encode_utf16()
+                .skip(app.answer_start)
+                .collect::<Vec<_>>(),
+            app.view.answer.encode_utf16().collect::<Vec<_>>()
+        );
+        app.focus(None);
+        render_answer(app, dc, "follow-up");
+        app.conversation
+            .ask("What is the quadratic formula?".into(), &app.view.answer);
+        app.view.answer.clear();
+        app.prepare_transcript();
+        app.job = Some(ai::fixture_text(&[
+            r"\[\boxed{x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}}\].",
+        ]));
+        app.replies();
+        assert!(app.view.pretty && app.math.offset > 0);
+        render_answer(app, dc, "follow-up-math");
+        app.action(Button::MathMode);
+        assert!(field_text(app.text).contains("What is the quadratic formula?"));
+        app.view.action = Some(Action::Custom);
+        app.view.text_only = Some("edited OCR".into());
+        app.view.draft.provider = Provider::Groq;
+        assert!(!app.view.can_ask());
+        app.settings.provider = Provider::Groq;
+        assert!(!app.confirm_destination(Action::Custom, Provider::Groq));
+        assert!(app.view.composing && !app.view.pretty && app.job.is_none());
+        assert_eq!(app.view.text_only.as_deref(), Some("edited OCR"));
+        assert!(app.conversation.transcript().is_empty() && field_text(app.text).is_empty());
+        app.view.composing = false;
+        app.view.action = Some(Action::Translate);
+        app.job = Some(ai::fixture_text(&[r"Sonuç: $\frac{1}{2}$"]));
+        app.replies();
+        assert_eq!(app.view.answer, r"Sonuç: $\frac{1}{2}$");
+        assert!(app.view.can_ask());
+        app.conversation.ask("Why?".into(), &app.view.answer);
+        app.hide();
+        assert!(app.conversation.transcript().is_empty() && field_text(app.text).is_empty());
+        assert!(!app.view.has_history && !app.view.has_query && app.math.formulas.is_empty());
     }
 
     unsafe fn check_resize(app: App, dc: HDC) -> App {
@@ -1853,7 +2361,7 @@ mod tests {
             assert_eq!(GdiplusStartup(&mut token, &startup, null_mut()), 0);
             let mut app = App::create().unwrap();
             app.settings = Settings::default();
-            app.view = Panel::new(app.settings);
+            app.view = Panel::new(app.settings.clone());
             let dc = GetDC(null_mut());
             let overlay = Buffer::new(dc, 620, 288).unwrap();
             let mut screen = Screen::fixture(dc);
@@ -1887,7 +2395,7 @@ mod tests {
             screen.release(142, 47);
             screen.dpi = 96;
             screen.work = screen.bounds;
-            screen.motion(140, 180);
+            screen.motion(190, 180);
             assert!(screen.ready());
             assert_eq!(screen.selected, Some(0));
             assert_eq!(original.width, 336);
@@ -2096,6 +2604,7 @@ mod tests {
             app.view.answer.clear();
             app.view.failure = ai::PRIVACY_MESSAGE.into();
             render_answer(&mut app, dc, "privacy");
+            check_new_actions(&mut app, dc);
             for (kind, icon) in [(ICON_SMALL, app.icons.tray), (ICON_BIG, app.icons.taskbar)] {
                 assert!(!icon.is_null());
                 assert_eq!(

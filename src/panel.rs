@@ -1,7 +1,7 @@
 use crate::{
     ai::Action,
     paint::*,
-    settings::{Provider, Settings as Preferences, LANGUAGES},
+    settings::{Length, Provider, Settings as Preferences, LANGUAGES},
 };
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT, DT_WORDBREAK};
 
@@ -18,6 +18,8 @@ const PROVIDER_BOX: R = r(RIGHT - 232, 194, 232, 36);
 const KEY_BOX: R = r(INNER, 284, RIGHT - INNER, 44);
 pub const KEY_FIELD: R = r(KEY_BOX.x + 14, KEY_BOX.y + 11, KEY_BOX.w - 58, 22);
 const ANSWER: R = r(MARGIN, 76, WIDTH, 339);
+const TEMPLATE_BOX: R = r(INNER, 234, RIGHT - INNER, 112);
+const LENGTH_BOX: R = r(196, 70, 288, 36);
 const LANGUAGE_ROW: i32 = 24;
 const LANGUAGE_MENU: R = r(
     RIGHT - 232,
@@ -28,6 +30,15 @@ const LANGUAGE_MENU: R = r(
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Button {
+    General,
+    Answers,
+    ChooseLength(Length),
+    Template,
+    Prompt,
+    SendPrompt,
+    Query,
+    Send,
+    MathMode,
     Close,
     Minimize,
     Maximize,
@@ -54,6 +65,20 @@ use Button::*;
 impl Button {
     fn base(self, panel: &Panel) -> R {
         match self {
+            General => r(116, 12, 68, 36),
+            Answers => r(184, 12, 70, 36),
+            ChooseLength(length) => r(
+                LENGTH_BOX.x + length as i32 * 96,
+                LENGTH_BOX.y,
+                96,
+                LENGTH_BOX.h,
+            ),
+            Template => TEMPLATE_BOX,
+            Prompt => r(MARGIN, 110, WIDTH, ANSWER.y + ANSWER.h - 110),
+            SendPrompt => r(362, 431, 138, 34),
+            Query => r(MARGIN, 377, 436, 42),
+            Send => r(456, 377, 44, 42),
+            MathMode => r(MARGIN, 431, 68, 34),
             Minimize | Maximize | Close => {
                 // Keep equal top and right insets at rest. At full size the
                 // close button reaches the corner of the monitor work area.
@@ -113,6 +138,12 @@ impl Button {
 pub struct Panel {
     pub dpi: u32,
     pub editing: bool,
+    pub answers: bool,
+    pub composing: bool,
+    pub has_query: bool,
+    pub has_history: bool,
+    pub math_available: bool,
+    pub pretty: bool,
     pub draft: Preferences,
     pub recording: bool,
     pub saved_key: bool,
@@ -142,13 +173,19 @@ impl Panel {
         Self {
             dpi: 96,
             editing: true,
-            draft,
+            answers: false,
+            composing: false,
+            has_query: false,
+            has_history: false,
+            math_available: false,
+            pretty: false,
             recording: false,
             saved_key: false,
             has_key: false,
             remove_key: false,
             groq_confirmed: false,
             result_provider: draft.provider,
+            draft,
             error: String::new(),
             hover: None,
             focus: None,
@@ -178,31 +215,53 @@ impl Panel {
 
     pub fn buttons(&self) -> Vec<Button> {
         let mut list = if self.editing {
-            let mut v = vec![
-                Record,
-                Language,
-                SelectProvider(Provider::OpenRouter),
-                SelectProvider(Provider::Groq),
-                GetKey,
-                Key,
-            ];
-            if self.has_key || self.saved_key {
-                v.push(Clear);
-            }
-            if self.draft.provider == Provider::Groq {
-                v.push(FreePlan);
+            let mut v = vec![General, Answers];
+            if self.answers {
+                v.extend(Length::ALL.map(ChooseLength));
+                v.extend([Language, Template]);
+            } else {
+                v.extend([
+                    Record,
+                    Language,
+                    SelectProvider(Provider::OpenRouter),
+                    SelectProvider(Provider::Groq),
+                    GetKey,
+                    Key,
+                ]);
+                if self.has_key || self.saved_key {
+                    v.push(Clear);
+                }
+                if self.draft.provider == Provider::Groq {
+                    v.push(FreePlan);
+                }
             }
             v.extend([New, Save]);
             if self.action.is_some() {
                 v.push(Return);
             }
             v
+        } else if self.composing {
+            vec![Settings, Prompt, SendPrompt]
         } else {
             let mut v = vec![Settings, Run];
+            if self.can_ask() {
+                v.push(Query);
+                if self.has_query && !self.busy {
+                    v.push(Send);
+                }
+            }
+            if self.math_available {
+                v.push(MathMode);
+            }
             if self.preview {
                 v.extend([Text, SendText]);
-            } else if !self.answer.is_empty() {
-                v.extend([Copy, Text]);
+            } else if self.has_output() {
+                if !self.answer.is_empty() {
+                    v.push(Copy);
+                }
+                if !self.pretty {
+                    v.push(Text);
+                }
             } else if self.failure == crate::ai::PRIVACY_MESSAGE {
                 v.push(Privacy);
             }
@@ -210,6 +269,19 @@ impl Panel {
         };
         list.extend([Minimize, Maximize, Close]);
         list
+    }
+
+    pub fn can_ask(&self) -> bool {
+        !self.editing
+            && !self.composing
+            && !self.preview
+            && self.action.is_some_and(|a| a != Action::Read)
+            && self.failure.is_empty()
+            && self.draft.provider == self.result_provider
+            && (self.busy || !self.answer.is_empty())
+    }
+    pub fn has_output(&self) -> bool {
+        !self.composing && (self.has_history || !self.answer.is_empty())
     }
 
     pub fn bounds(&self) -> R {
@@ -241,8 +313,11 @@ impl Panel {
         (area.w - normal.w, area.h - normal.h)
     }
 
-    fn rect(&self, b: Button) -> R {
+    pub fn rect(&self, b: Button) -> R {
         let base = b.base(self);
+        if matches!(b, General | Answers) {
+            return base.scale(self.dpi);
+        }
         if b.is_caption() || matches!(b, Return | Settings) {
             return base
                 .scale(self.dpi)
@@ -252,7 +327,10 @@ impl Panel {
         let (dx, dy) = self.expansion();
         match b {
             Text => self.answer_rect(),
-            Run | Copy | SendText => a.shift(dx, dy),
+            Run | Copy | SendText | Send | SendPrompt => a.shift(dx, dy),
+            MathMode => a.shift(0, dy),
+            Query => r(a.x, a.y + dy, a.w + dx, a.h),
+            Prompt => r(a.x, a.y, a.w + dx, a.h + dy),
             _ => a,
         }
     }
@@ -262,7 +340,12 @@ impl Panel {
         if self.language_cursor.is_some() {
             return (0..LANGUAGES.len()).map(LanguageItem).find(inside);
         }
-        if self.editing && !self.has_key && !self.saved_key && self.place(KEY_BOX).has(x, y) {
+        if self.editing
+            && !self.answers
+            && !self.has_key
+            && !self.saved_key
+            && self.place(KEY_BOX).has(x, y)
+        {
             return Some(Key);
         }
         self.buttons().into_iter().find(inside)
@@ -273,6 +356,9 @@ impl Panel {
         let (dx, dy) = self.expansion();
         a.w += dx;
         a.h += dy;
+        if self.can_ask() {
+            a.h -= px(54, self.dpi);
+        }
         a
     }
 
@@ -285,12 +371,12 @@ impl Panel {
 
     fn body(&self) -> R {
         let mut a = self.answer_area();
-        if self.show_destination() {
+        if self.show_destination() || (self.has_history && self.busy && self.answer.is_empty()) {
             let row = px(26, self.dpi);
             a.y += row;
             a.h -= row;
         }
-        if !self.failure.is_empty() && !self.answer.is_empty() {
+        if !self.failure.is_empty() && self.has_output() {
             a.h -= px(60, self.dpi);
         }
         a
@@ -325,12 +411,50 @@ impl Panel {
                 "Save & capture"
             };
             self.button(c, New, Icon::Capture, label);
-            self.settings(c);
+            if self.answers {
+                self.answer_settings(c);
+            } else {
+                self.settings(c);
+            }
+        } else if self.composing {
+            let area = self.answer_area();
+            c.fill(r(area.x, c.p(TITLE_HEIGHT), area.w, 1), LINE);
+            c.text(
+                r(area.x, area.y, area.w, c.p(22)),
+                &format!(
+                    "Send instructions and {} to {}",
+                    if self.text_only.is_some() {
+                        "text"
+                    } else {
+                        "image"
+                    },
+                    self.draft.provider.name()
+                ),
+                14,
+                false,
+                SUB,
+                DT_LEFT,
+            );
+            self.input_border(c, Prompt);
+            if !self.error.is_empty() {
+                let a = self.rect(SendPrompt);
+                c.text(
+                    r(area.x, a.y, a.x - area.x - c.p(8), a.h),
+                    &self.error,
+                    13,
+                    false,
+                    BLUE,
+                    DT_LEFT,
+                );
+            }
+            self.button(c, SendPrompt, Icon::Send, "Send prompt");
         } else {
             self.result(c);
         }
         if let Some(b) = self.focus {
-            if !matches!(b, Key | Text) && self.language_cursor.is_none() {
+            if !matches!(b, Key | Text | Template | Query | Prompt)
+                && self.language_cursor.is_none()
+            {
                 if b.is_caption() {
                     c.frame(self.rect(b).inset(c.p(3)), BLUE);
                 } else if b == FreePlan {
@@ -351,14 +475,27 @@ impl Panel {
             // The supplied tile has a five-pixel inset to the visible mark.
             c.brand(s(MARGIN - 5, 13, 82, 34), Brand::Logo);
             c.fill(s(110, 21, 1, 18), OUTLINE);
-            c.text(
-                s(124, 0, 126, TITLE_HEIGHT),
-                "Settings",
-                15,
-                false,
-                SUB,
-                DT_LEFT,
-            );
+            for (b, label) in [(General, "General"), (Answers, "Answers")] {
+                let a = self.rect(b);
+                let active = self.answers == (b == Answers);
+                if self.hover == Some(b) {
+                    c.round(a, 8, GROUP, None);
+                }
+                c.text(
+                    a,
+                    label,
+                    14,
+                    active,
+                    if active { BLUE } else { SUB },
+                    DT_CENTER,
+                );
+                if active {
+                    c.fill(
+                        r(a.x + c.p(10), a.bottom() - c.p(2), a.w - c.p(20), c.p(2)),
+                        BLUE,
+                    );
+                }
+            }
             if self.action.is_some() {
                 self.button(
                     c,
@@ -423,6 +560,148 @@ impl Panel {
         }
     }
 
+    fn input_border(&self, c: &Canvas, b: Button) {
+        let a = self.rect(b);
+        c.round(
+            a,
+            9,
+            INPUT,
+            Some(if self.focus == Some(b) {
+                BLUE
+            } else if self.hover == Some(b) {
+                OUTLINE
+            } else {
+                LINE
+            }),
+        );
+    }
+
+    pub fn language_index(&self) -> usize {
+        if self.answers {
+            self.draft.translate_to
+        } else {
+            self.draft.language
+        }
+    }
+
+    fn language_name(&self, index: usize) -> String {
+        if self.answers && index == 0 {
+            format!("Default ({})", LANGUAGES[self.draft.language.max(1)])
+        } else {
+            language_label(index).into()
+        }
+    }
+
+    fn answer_settings(&self, c: &Canvas) {
+        let s = |x, y, w, h| self.place(r(x, y, w, h));
+        c.round(s(MARGIN, TITLE_HEIGHT, WIDTH, 112), 14, GROUP, Some(LINE));
+        c.fill(s(INNER, 116, RIGHT - INNER, 1), LINE);
+        c.text(
+            s(INNER, 70, 155, 36),
+            "Answer length",
+            15,
+            false,
+            INK,
+            DT_LEFT,
+        );
+        c.round(self.place(LENGTH_BOX), 9, INPUT, Some(LINE));
+        for option in Length::ALL {
+            let b = ChooseLength(option);
+            let a = self.rect(b);
+            let selected = self.draft.length == option;
+            let hot = self.hover == Some(b);
+            if selected || hot {
+                c.round(
+                    a.inset(c.p(3)),
+                    7,
+                    if selected { ACTIVE } else { GROUP },
+                    None,
+                );
+            }
+            c.text(
+                a,
+                option.label(),
+                14,
+                selected,
+                if selected {
+                    BLUE
+                } else if hot {
+                    INK
+                } else {
+                    SUB
+                },
+                DT_CENTER,
+            );
+        }
+        c.text(
+            s(INNER, 126, 200, 36),
+            "Translate to",
+            15,
+            false,
+            INK,
+            DT_LEFT,
+        );
+        self.language_field(c);
+        c.round(s(MARGIN, 184, WIDTH, 178), 14, GROUP, Some(LINE));
+        c.text(
+            s(INNER, 190, 170, 38),
+            "Custom prompt",
+            15,
+            false,
+            INK,
+            DT_LEFT,
+        );
+        c.text(
+            s(224, 190, 260, 38),
+            "Optional · saved on this PC",
+            13,
+            false,
+            SUB,
+            DT_RIGHT,
+        );
+        self.input_border(c, Template);
+        let note = if !self.error.is_empty() {
+            &self.error
+        } else if self.needs_key {
+            "Open General to add your provider key."
+        } else {
+            "Custom lets you review and edit this prompt before sending."
+        };
+        c.text(
+            s(MARGIN, 371, WIDTH, 38),
+            note,
+            14,
+            false,
+            if self.error.is_empty() { SUB } else { BLUE },
+            DT_LEFT,
+        );
+        self.save_button(c);
+    }
+
+    fn language_field(&self, c: &Canvas) {
+        let language = self.rect(Language);
+        self.input_border(c, Language);
+        c.text(
+            r(
+                language.x + c.p(14),
+                language.y,
+                language.w - c.p(52),
+                language.h,
+            ),
+            &self.language_name(self.language_index()),
+            14,
+            false,
+            INK,
+            DT_LEFT,
+        );
+        c.icon(
+            r(language.right() - c.p(40), language.y, c.p(40), language.h)
+                .centered(c.p(16), c.p(16)),
+            Icon::Chevron,
+            SUB,
+        );
+    }
+
     fn settings(&self, c: &Canvas) {
         let s = |x, y, w, h| self.place(r(x, y, w, h));
         c.round(s(MARGIN, TITLE_HEIGHT, WIDTH, 112), 14, GROUP, Some(LINE));
@@ -454,33 +733,7 @@ impl Panel {
             );
         }
         self.shortcut(c);
-        let language = self.rect(Language);
-        let hot = self.hover == Some(Language) || self.pressed == Some(Language);
-        c.round(
-            language,
-            9,
-            if hot { RAISED } else { INPUT },
-            Some(if hot { OUTLINE } else { LINE }),
-        );
-        c.text(
-            r(
-                language.x + c.p(14),
-                language.y,
-                language.w - c.p(52),
-                language.h,
-            ),
-            language_label(self.draft.language),
-            14,
-            false,
-            INK,
-            DT_LEFT,
-        );
-        c.icon(
-            r(language.right() - c.p(40), language.y, c.p(40), language.h)
-                .centered(c.p(16), c.p(16)),
-            Icon::Chevron,
-            SUB,
-        );
+        self.language_field(c);
 
         // A single segmented control keeps both destinations in view.
         let provider = self.draft.provider;
@@ -560,6 +813,9 @@ impl Panel {
             self.button(c, Clear, Icon::Close, "");
         }
         self.guidance(c);
+        self.save_button(c);
+    }
+    fn save_button(&self, c: &Canvas) {
         let save = if self.needs_key {
             "Save & send"
         } else if self.action.is_some() {
@@ -695,7 +951,7 @@ impl Panel {
             if i == cursor {
                 c.round(a, 7, ACTIVE, None);
             }
-            if i == self.draft.language {
+            if i == self.language_index() {
                 c.icon(
                     r(a.x, a.y, c.p(32), a.h).centered(c.p(16), c.p(16)),
                     Icon::Check,
@@ -704,7 +960,7 @@ impl Panel {
             }
             c.text(
                 r(a.x + c.p(32), a.y, a.w - c.p(42), a.h),
-                language_label(i),
+                &self.language_name(i),
                 14,
                 false,
                 INK,
@@ -720,6 +976,8 @@ impl Panel {
                 Provider::OpenRouter => "Review text before sending to OpenRouter.",
                 Provider::Groq => "Review text before sending to Groq.",
             }
+        } else if self.busy && self.has_history && self.answer.is_empty() {
+            "Answering follow-up…"
         } else if self.busy && self.text_only.is_some() && self.answer.is_empty() {
             "Sending text only…"
         } else if self.busy && self.answer.is_empty() {
@@ -760,7 +1018,7 @@ impl Panel {
             );
         }
         if !self.failure.is_empty() {
-            let top = if self.answer.is_empty() {
+            let top = if !self.has_output() {
                 body.y
             } else {
                 body.bottom() + c.p(8)
@@ -776,8 +1034,59 @@ impl Panel {
             );
             c.text(text, &self.failure, 14, false, INK, DT_WORDBREAK);
         }
-        if self.failure == crate::ai::PRIVACY_MESSAGE && self.answer.is_empty() {
+        if self.failure == crate::ai::PRIVACY_MESSAGE && !self.has_output() {
             self.button(c, Privacy, Icon::Arrow, "Open privacy settings");
+        }
+        if self.can_ask() {
+            let input = self.rect(Query);
+            let send = self.rect(Send);
+            let box_rect = r(input.x, input.y, send.right() - input.x, input.h);
+            c.round(
+                box_rect,
+                10,
+                INPUT,
+                Some(if self.focus == Some(Query) {
+                    BLUE
+                } else {
+                    OUTLINE
+                }),
+            );
+            if !self.has_query && self.focus != Some(Query) {
+                c.text(
+                    input.inset(c.p(12)),
+                    "Ask a follow-up...",
+                    15,
+                    false,
+                    SUB,
+                    DT_LEFT,
+                );
+            }
+            let enabled = self.has_query && !self.busy;
+            let color = if enabled {
+                primary_color(self.hover == Some(Send), self.pressed == Some(Send))
+            } else {
+                RAISED
+            };
+            c.round(send.centered(c.p(32), c.p(32)), 7, color, None);
+            c.icon(
+                send.centered(c.p(18), c.p(18)),
+                Icon::Send,
+                if enabled { INK } else { SUB },
+            );
+        }
+        if self.math_available {
+            let a = self.rect(MathMode);
+            if self.hover == Some(MathMode) {
+                c.round(a, 8, RAISED, None);
+            }
+            c.text(
+                a,
+                if self.pretty { "Text" } else { "Math" },
+                14,
+                true,
+                BLUE,
+                DT_CENTER,
+            );
         }
         if self.busy {
             self.button(c, Run, Icon::Stop, "Stop");
@@ -811,7 +1120,7 @@ impl Panel {
         let a = self.rect(b);
         let hot = self.hover == Some(b);
         let pressed = self.pressed == Some(b);
-        let primary = matches!(b, Save | Copy | SendText);
+        let primary = matches!(b, Save | Copy | SendText | SendPrompt);
         let small = matches!(b, Settings | Clear | Return);
         let (fill, ink) = if b == Copy && self.answer.is_empty() {
             (GROUP, SUB)
@@ -878,6 +1187,63 @@ mod tests {
         panel.preview = false;
         panel.text_only = None;
         assert!(panel.result_status(Action::Read).is_empty());
+    }
+
+    #[test]
+    fn answer_controls_fit_and_local_ocr_has_no_send_action() {
+        let mut panel = Panel::new(Default::default());
+        panel.action = Some(Action::Custom);
+        panel.answer = "Answer".into();
+        panel.has_query = true;
+        panel.math_available = true;
+        for dpi in [96, 120, 144, 192] {
+            panel.dpi = dpi;
+            panel.editing = true;
+            panel.answers = true;
+            for b in [
+                General,
+                Answers,
+                Template,
+                Language,
+                ChooseLength(Length::Minimal),
+                ChooseLength(Length::Balanced),
+                ChooseLength(Length::Detailed),
+            ] {
+                let a = panel.rect(b);
+                assert_eq!(panel.hit(a.x + 1, a.y + 1), Some(b));
+            }
+            panel.editing = false;
+            for size in [MIN_ANSWER, PANEL, r(0, 0, 1100, 760)] {
+                panel.resized = Some(size.scale(dpi));
+                panel.composing = true;
+                let area = panel.rect(Prompt);
+                assert!(area.h >= px(110, dpi) - 1 && area.bottom() < panel.rect(SendPrompt).y);
+                assert_eq!(panel.hit(area.x + 5, area.y + 5), Some(Prompt));
+                panel.composing = false;
+                assert!(panel.answer_rect().bottom() < panel.rect(Query).y);
+                assert_eq!(panel.rect(Query).right(), panel.rect(Send).x);
+                assert_eq!(panel.rect(Send).right(), panel.rect(Copy).right());
+                assert!(panel.rect(Send).bottom() < panel.rect(Run).y);
+                assert!(panel.rect(MathMode).right() < panel.rect(Run).x);
+                for b in [Query, Send, MathMode, Copy, Run] {
+                    let a = panel.rect(b);
+                    assert_eq!(panel.hit(a.x + a.w / 2, a.y + a.h / 2), Some(b));
+                }
+            }
+        }
+        panel.busy = true;
+        assert!(panel.buttons().contains(&Query));
+        assert!(!panel.buttons().contains(&Send));
+        panel.busy = false;
+        panel.action = Some(Action::Read);
+        assert!(!panel.can_ask());
+        panel.action = Some(Action::Translate);
+        assert!(panel.can_ask());
+        panel.preview = true;
+        assert!(!panel.can_ask());
+        panel.preview = false;
+        panel.draft.provider = Provider::Groq;
+        assert!(!panel.can_ask());
     }
 
     #[test]

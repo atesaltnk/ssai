@@ -156,7 +156,7 @@ unsafe fn selections(live: bool, count: usize) {
     let _session = Session(token);
     let mut app = App::create().unwrap();
     app.settings.language = 1; // English, in memory only
-    app.view = Panel::new(app.settings);
+    app.view = Panel::new(app.settings.clone());
     let (overlay, panel, text) = (app.overlay, app.panel, app.text);
     // No tray registration or hotkey. Never enter start_capture / Screen::grab.
     APP.with(|slot| *slot.borrow_mut() = Some(app));
@@ -191,10 +191,12 @@ unsafe fn selections(live: bool, count: usize) {
             if failed {
                 break (us(), "error");
             }
-            let visible = IsWindowVisible(text) != 0 && !field_text(text).trim().is_empty();
+            let pretty = state(|a| a.view.pretty).unwrap();
+            let visible =
+                (pretty || IsWindowVisible(text) != 0) && !field_text(text).trim().is_empty();
             if visible && (first.is_none() || !busy) {
                 UpdateWindow(panel);
-                present(text);
+                present(if pretty { panel } else { text });
                 let elapsed = us();
                 first.get_or_insert(elapsed);
                 if !busy {

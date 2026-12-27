@@ -226,6 +226,8 @@ pub enum Icon {
     Read,
     Key,
     Arrow,
+    Send,
+    Pencil,
     Chevron,
     Check,
     Stop,
@@ -596,6 +598,14 @@ impl Canvas {
                 Arrow => {
                     line(&[(5, 19), (19, 5), (19, 16)]);
                     line(&[(19, 5), (8, 5)]);
+                }
+                Send => {
+                    line(&[(5, 11), (12, 4), (19, 11)]);
+                    line(&[(12, 4), (12, 20)]);
+                }
+                Pencil => {
+                    line(&[(3, 21), (5, 15), (17, 3), (21, 7), (9, 19), (3, 21)]);
+                    line(&[(14, 6), (18, 10)]);
                 }
                 Chevron => {
                     line(&[(5, 9), (12, 16), (19, 9)]);
