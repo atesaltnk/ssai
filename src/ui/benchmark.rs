@@ -157,7 +157,7 @@ unsafe fn selections(live: bool, count: usize) {
     let mut app = App::create().unwrap();
     app.settings.language = 1; // English, in memory only
     app.view = Panel::new(app.settings.clone());
-    let (overlay, panel, text) = (app.overlay, app.panel, app.text);
+    let (overlay, panel) = (app.overlay, app.panel);
     // No tray registration or hotkey. Never enter start_capture / Screen::grab.
     APP.with(|slot| *slot.borrow_mut() = Some(app));
     let mut failures = 0;
@@ -181,6 +181,7 @@ unsafe fn selections(live: bool, count: usize) {
         let menu = us();
         let action = us();
         assert!(state(|a| a.keyboard(if live { 0x31 } else { 0x34 })).unwrap());
+        let text = state(|a| a.text).unwrap();
         present(panel);
         let opened = us();
         let mut first = None;

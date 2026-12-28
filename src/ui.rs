@@ -2,6 +2,7 @@
 //! thread-local borrow ends before default processing or window dragging.
 #[cfg(test)]
 mod benchmark;
+mod reader;
 mod scroll;
 
 use crate::{
@@ -46,6 +47,8 @@ struct App {
     overlay: HWND,
     key: HWND,
     text: HWND,
+    plain: HWND,
+    reader: HWND,
     template: HWND,
     prompt: HWND,
     query: HWND,
@@ -127,6 +130,11 @@ pub fn run() {
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        // EM_REQUESTRESIZE replies synchronously while the App is borrowed.
+        WM_NOTIFY if wp == reader::ID && lp != 0 => {
+            reader::resized(hwnd, lp);
+            return 0;
+        }
         WM_ERASEBKGND => return 1,
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = wp as HDC;
@@ -210,6 +218,25 @@ unsafe fn mouse() -> POINT {
 
 fn panel_dpi(dpi: u32, work: R) -> u32 {
     dpi.min((work.w * 96 / PANEL.w).min(work.h * 96 / PANEL.h).max(72) as u32)
+}
+
+const READING_SIZE: R = r(0, 0, 620, 564);
+
+fn answer_window(area: R, work: R, dpi: u32, gap: i32) -> R {
+    let size = READING_SIZE.scale(dpi);
+    let compact = PANEL.scale(dpi);
+    // Leave the question visible whenever the compact window could fit.
+    let side = (area.x - work.x).max(work.right() - area.right()) - gap;
+    let vertical = (area.y - work.y).max(work.bottom() - area.bottom()) - gap;
+    let (mut w, mut h) = (size.w.min(work.w), size.h.min(work.h));
+    if w > side && h > vertical {
+        if side >= compact.w {
+            w = side;
+        } else if vertical >= compact.h {
+            h = vertical;
+        }
+    }
+    capture::beside(area, work, w, h, gap)
 }
 
 fn resize_hit(a: R, p: POINT, dpi: u32) -> Option<u32> {
@@ -383,6 +410,8 @@ impl App {
             overlay,
             key,
             text,
+            plain: text,
+            reader: null_mut(),
             template,
             prompt,
             query,
@@ -488,12 +517,12 @@ impl App {
         if self.fonts.as_ref().is_none_or(|(old, _)| *old != dpi) {
             let fonts = [
                 Font::new(16, false, dpi),
-                Font::new(18, false, dpi),
+                Font::prose(dpi),
                 Font::new(15, false, dpi),
             ];
             for (hwnd, font) in [
                 (self.key, &fonts[0]),
-                (self.text, &fonts[1]),
+                (self.plain, &fonts[1]),
                 (self.prompt, &fonts[0]),
                 (self.template, &fonts[2]),
                 (self.query, &fonts[2]),
@@ -509,6 +538,9 @@ impl App {
             self.fonts = Some((dpi, fonts));
         }
         let output = self.view.answer_rect();
+        if self.styled() {
+            reader::scale(self.text, dpi);
+        }
         let query = self.view.rect(Button::Query);
         let query = r(
             query.x + px(12, dpi),
@@ -540,6 +572,9 @@ impl App {
             );
         }
         self.measure_scroll_page();
+        if self.styled() {
+            reader::measure(self.text);
+        }
         if self.view.pretty && !self.view.editing {
             let dc = GetDC(self.panel);
             self.math.prepare(
@@ -608,7 +643,9 @@ impl App {
         self.view.dpi = panel_dpi(dpi, work);
         let size = PANEL.scale(self.view.dpi);
         let rect = if let Some(a) = anchor {
-            capture::beside(a, work, size.w, size.h, px(14, dpi))
+            let answer = answer_window(a, work, self.view.dpi, px(14, dpi));
+            self.view.resized = Some(r(0, 0, answer.w, answer.h));
+            answer
         } else {
             size.shift(
                 work.x + (work.w - size.w) / 2,
@@ -1004,7 +1041,6 @@ impl App {
         self.view.math_available = false;
         self.view.pretty = false;
         self.math = Default::default();
-        SendMessageW(self.text, EM_SETREADONLY, 1, 0);
         self.prepare_transcript();
         self.job = match ai::start(
             self.panel as _,
@@ -1024,13 +1060,26 @@ impl App {
         self.move_controls();
     }
     unsafe fn prepare_transcript(&mut self) {
-        let history = self
-            .conversation
-            .transcript()
-            .replace('\r', "")
-            .replace('\n', "\r\n");
-        SetWindowTextW(self.text, wide(&history).as_ptr());
-        self.answer_start = GetWindowTextLengthW(self.text) as usize;
+        self.choose_output();
+        SendMessageW(self.text, EM_SETREADONLY, 1, 0);
+        let history = self.conversation.transcript();
+        self.answer_start = if self.styled() {
+            SetWindowTextW(self.text, w!(""));
+            if history.is_empty() {
+                0
+            } else {
+                reader::append(
+                    self.text,
+                    &history,
+                    0,
+                    self.view.action == Some(Action::Solve),
+                )
+            }
+        } else {
+            let history = history.replace('\r', "").replace('\n', "\r\n");
+            SetWindowTextW(self.text, wide(&history).as_ptr());
+            GetWindowTextLengthW(self.text) as usize
+        };
         self.view.has_history = self.answer_start > 0;
         if self.answer_start > 0 {
             SendMessageW(
@@ -1062,8 +1111,6 @@ impl App {
                     self.view.preview = true;
                     self.view.failure = reason;
                     self.view.answer.clear();
-                    SetWindowTextW(self.text, w!(""));
-                    SendMessageW(self.text, EM_SETREADONLY, 0, 0);
                     update = text;
                     complete = true;
                 }
@@ -1082,7 +1129,6 @@ impl App {
                         {
                             update = text.clone();
                             self.view.preview = true;
-                            SendMessageW(self.text, EM_SETREADONLY, 0, 0);
                         }
                     }
                     complete = true;
@@ -1105,6 +1151,11 @@ impl App {
         } else {
             Vec::new()
         };
+        if self.view.preview {
+            self.choose_output();
+            SetWindowTextW(self.text, w!(""));
+            SendMessageW(self.text, EM_SETREADONLY, 0, 0);
+        }
         if !update.is_empty() {
             self.append(&update);
         }
@@ -1141,11 +1192,29 @@ impl App {
     unsafe fn append(&mut self, update: &str) {
         // Append just the new characters. Preserve selection and scroll even
         // when the reader is already partway through a long response.
+        let old_len = self.view.answer.len();
         self.view.answer.push_str(update);
         if self.view.copied {
             self.view.copied = false;
             redraw(self.panel);
         }
+        if self.styled() {
+            reader::append(
+                self.text,
+                &self.view.answer,
+                old_len,
+                self.view.action == Some(Action::Solve),
+            );
+        } else {
+            self.append_plain(update);
+        }
+        if self.view.editing || self.view.pretty {
+            ShowWindow(self.text, SW_HIDE);
+        }
+        redraw(self.text);
+        self.invalidate_scroll();
+    }
+    unsafe fn append_plain(&self, update: &str) {
         let (start, end) = selection_range(self.text);
         let first_line = SendMessageW(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         let out = update.replace(['\r', '\0'], "").replace('\n', "\r\n");
@@ -1161,11 +1230,6 @@ impl App {
         let now = SendMessageW(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
         SendMessageW(self.text, EM_LINESCROLL, 0, first_line - now);
         SendMessageW(self.text, WM_SETREDRAW, 1, 0);
-        if self.view.editing || self.view.pretty {
-            ShowWindow(self.text, SW_HIDE);
-        }
-        redraw(self.text);
-        self.invalidate_scroll();
     }
 }
 
@@ -1338,10 +1402,23 @@ impl App {
             Settings => self.show_settings(),
             Copy => {
                 if !self.view.answer.is_empty() {
-                    let (start, end) = selection_range(self.text);
-                    SendMessageW(self.text, EM_SETSEL, self.answer_start, -1);
-                    SendMessageW(self.text, WM_COPY, 0, 0);
-                    SendMessageW(self.text, EM_SETSEL, start, end);
+                    if self.styled() {
+                        // Copy plain text without the reader's colors or hanging indents.
+                        let answer = self
+                            .view
+                            .answer
+                            .replace(['\r', '\0'], "")
+                            .replace('\n', "\r\n");
+                        SetWindowTextW(self.plain, wide(&answer).as_ptr());
+                        SendMessageW(self.plain, EM_SETSEL, 0, -1);
+                        SendMessageW(self.plain, WM_COPY, 0, 0);
+                        SetWindowTextW(self.plain, w!(""));
+                    } else {
+                        let (start, end) = selection_range(self.text);
+                        SendMessageW(self.text, EM_SETSEL, self.answer_start, -1);
+                        SendMessageW(self.text, WM_COPY, 0, 0);
+                        SendMessageW(self.text, EM_SETSEL, start, end);
+                    }
                     self.view.copied = true;
                     SetTimer(self.panel, 1, 1500, None);
                 }
@@ -1881,6 +1958,21 @@ mod tests {
         let small = r(0, 0, 640, 500);
         let actual = PANEL.scale(panel_dpi(144, small));
         assert!(actual.w <= small.w && actual.h <= small.h);
+        for dpi in [96, 120, 144, 192] {
+            let area = r(20, 40, 200, 100).scale(dpi);
+            let gap = px(14, dpi);
+            let answer = answer_window(area, work.scale(dpi), dpi, gap);
+            assert_eq!((answer.w, answer.h), (px(620, dpi), px(564, dpi)));
+            assert_eq!(answer.y, area.bottom() + gap);
+            let narrow = r(0, 0, 790, 600).scale(dpi);
+            let side = answer_window(area, narrow, dpi, gap);
+            assert_eq!(side.x, area.right() + gap);
+            assert!(side.right() <= narrow.right());
+            let short = r(0, 0, 676, 660).scale(dpi);
+            let below = answer_window(area, short, dpi, gap);
+            assert_eq!(below.y, area.bottom() + gap);
+            assert!(below.bottom() <= short.bottom());
+        }
     }
 
     unsafe fn check_symbol(dc: HDC, area: R, background: u32) {
@@ -1965,17 +2057,19 @@ mod tests {
         if app.view.pretty && !app.view.editing {
             app.math.draw(&canvas, app.view.answer_rect());
         } else if app.view.has_output() && !app.view.editing {
-            let mut font = LOGFONTW::default();
-            let handle = SendMessageW(app.text, WM_GETFONT, 0, 0);
-            assert_ne!(
-                GetObjectW(
-                    handle as _,
-                    size_of::<LOGFONTW>() as _,
-                    (&mut font as *mut LOGFONTW).cast()
-                ),
-                0
-            );
-            assert_eq!((font.lfHeight, font.lfWeight), (-px(18, dpi), 600));
+            if !app.styled() {
+                let mut font = LOGFONTW::default();
+                let handle = SendMessageW(app.text, WM_GETFONT, 0, 0);
+                assert_ne!(
+                    GetObjectW(
+                        handle as _,
+                        size_of::<LOGFONTW>() as _,
+                        (&mut font as *mut LOGFONTW).cast()
+                    ),
+                    0
+                );
+                assert_eq!((font.lfHeight, font.lfWeight), (-px(17, dpi), 400));
+            }
             SaveDC(buf.dc);
             let output = app.view.answer_rect();
             SetViewportOrgEx(buf.dc, output.x, output.y, null_mut());
@@ -2027,6 +2121,92 @@ mod tests {
             }
         }
         snapshot(&buf, name);
+    }
+
+    unsafe fn check_reader(app: &mut App, dc: HDC) {
+        use windows::Win32::UI::Controls::RichEdit as re;
+
+        app.view.editing = false;
+        app.view.action = Some(Action::Solve);
+        app.view.resized = Some(READING_SIZE);
+        app.prepare_transcript();
+        app.move_controls();
+        assert!(app.styled());
+        let sample = "HF (hydrogen fluoride)\n\n\
+            1. Compare the molecules: HCl, HBr and HI have dipole interactions and London dispersion forces. The latter get stronger as the electron cloud gets larger.\n\
+            2. Look for hydrogen bonds: In HF, fluorine pulls electrons away from hydrogen. This lets hydrogen attract fluorine in a nearby molecule.\n\
+            3. Compare boiling points: Separating HF molecules takes more energy than separating HI molecules, even though HI is heavier.";
+        for part in sample.split_inclusive(' ') {
+            app.append(part);
+        }
+        assert_eq!(field_text(app.text), sample.replace('\n', "\r\n"));
+        for (needle, size, bold, color) in [
+            ("HF (", 21, true, INK),
+            ("1.", 17, true, BLUE),
+            ("Look for", 17, true, INK),
+            ("Separating", 17, false, PROSE),
+        ] {
+            let at = sample[..sample.find(needle).unwrap()]
+                .encode_utf16()
+                .count();
+            SendMessageW(app.text, EM_SETSEL, at, (at + 1) as _);
+            let mut font = re::CHARFORMATW {
+                cbSize: size_of::<re::CHARFORMATW>() as _,
+                ..Default::default()
+            };
+            SendMessageW(
+                app.text,
+                re::EM_GETCHARFORMAT,
+                re::SCF_SELECTION as _,
+                (&mut font as *mut _) as _,
+            );
+            assert_eq!(font.yHeight, size * 15, "{needle}");
+            assert_eq!(font.dwEffects.contains(re::CFE_BOLD), bold, "{needle}");
+            assert_eq!(font.crTextColor.0, bgr(color), "{needle}");
+        }
+        SendMessageW(app.text, EM_SETSEL, 0, 0);
+        render_answer(app, dc, "steps");
+        app.view.resized = Some(r(0, 0, 520, 558));
+        render_answer(app, dc, "steps-compact");
+        let total = reader::height(app.panel);
+        assert!(
+            total <= app.view.answer_rect().h,
+            "extra scroll space: {total}"
+        );
+        app.view.resized = Some(MIN_ANSWER);
+        render_answer(app, dc, "steps-small");
+        let track = app.view.scroll_gutter();
+        let total = reader::height(app.panel);
+        assert!(total > track.h, "measured height {total} in {track:?}");
+        let x = track.x + 2;
+        SendMessageW(app.text, EM_SETSEL, 0, 2);
+        assert!(app.scroll_message(WM_LBUTTONDOWN, 0, x, track.y + 1));
+        assert!(app.scroll_message(WM_MOUSEMOVE, 0, x, track.bottom() + 10));
+        assert!(app.scroll_message(WM_LBUTTONUP, 0, x, track.bottom() + 10));
+        let bottom = reader::offset(app.text);
+        render_answer(app, dc, "steps-end");
+        assert!(
+            (bottom - (total - track.h)).abs() <= 2,
+            "bottom {bottom}, height {total}"
+        );
+        app.append("\n4) Check the units.");
+        assert_eq!(selection_range(app.text), (0, 2));
+        assert_eq!(reader::offset(app.text), bottom);
+        app.conversation.ask("Neden HF?".into(), &app.view.answer);
+        app.view.answer.clear();
+        app.prepare_transcript();
+        app.append("Çünkü HF molekülleri arasında hidrojen bağları oluşur.");
+        app.show_latest_answer();
+        assert!(reader::offset(app.text) > 0);
+        assert_eq!(selection_range(app.text).0, app.answer_start);
+        assert!(field_text(app.text).ends_with(&app.view.answer));
+        render_answer(app, dc, "steps-follow-up");
+        app.view.action = Some(Action::Translate);
+        app.clear_conversation();
+        app.prepare_transcript();
+        assert_eq!(app.text, app.plain);
+        assert!(field_text(app.reader).is_empty());
+        app.hide();
     }
 
     unsafe fn check_new_actions(app: &mut App, dc: HDC) {
@@ -2162,6 +2342,7 @@ The identity matrix leaves a vector unchanged.
         assert!(transcript.starts_with("x = 5") && transcript.contains("You: Why subtract 7?"));
         assert_eq!(
             transcript
+                .replace('\r', "")
                 .encode_utf16()
                 .skip(app.answer_start)
                 .collect::<Vec<_>>(),
@@ -2292,13 +2473,14 @@ The identity matrix leaves a vector unchanged.
     }
 
     unsafe fn check_scrollbar(mut app: App, dc: HDC) -> App {
+        app.view.action = Some(Action::Read);
+        app.prepare_transcript();
         let edit = app.text;
         let first = || SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
         assert_eq!(GetWindowLongW(edit, GWL_STYLE) as u32 & WS_VSCROLL, 0);
         let wheel_down = ((-120i16) as u16 as usize) << 16;
         assert!(!app.scroll_message(WM_MOUSEWHEEL, wheel_down, 0, 0));
         assert_eq!(first(), 0);
-        app.view.action = Some(Action::Read);
         let sample = (1..=30)
             .map(|i| format!("Line {i:02}   Sample text for scrolling"))
             .collect::<Vec<_>>()
@@ -2341,6 +2523,7 @@ The identity matrix leaves a vector unchanged.
         render_answer(&mut app, dc, "scroll-144");
         app.view.dpi = 96;
         app.view.action = Some(Action::Solve);
+        app.prepare_transcript();
         app.move_controls();
         app
     }
@@ -2377,6 +2560,7 @@ The identity matrix leaves a vector unchanged.
             app.settings = Settings::default();
             app.view = Panel::new(app.settings.clone());
             let dc = GetDC(null_mut());
+            check_reader(&mut app, dc);
             let overlay = Buffer::new(dc, 620, 288).unwrap();
             let mut screen = Screen::fixture(dc);
             let check_brightness = |screen: &Screen| {
@@ -2558,6 +2742,8 @@ The identity matrix leaves a vector unchanged.
             app.view = Panel::new(Settings::default());
             app.view.action = Some(Action::Solve);
             app.return_to_answer();
+            app.prepare_transcript();
+            assert!(app.styled());
             app.job = Some(ai::fixture());
             app.view.busy = true;
             render_answer(&mut app, dc, "loading");
@@ -2599,6 +2785,7 @@ The identity matrix leaves a vector unchanged.
             render_answer(&mut app, dc, "physics-144");
             app.view.dpi = 96;
             app.view.action = Some(Action::Read);
+            app.prepare_transcript();
             app.view.answer.clear();
             SetWindowTextW(app.text, w!(""));
             let literal = r"$x^2$ and \frac{a}{b}";

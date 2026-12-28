@@ -150,8 +150,9 @@ impl Task {
             Solve => (
                 "Solve the selected problem. Put the final answer on the first line, \
                  including the option or units when relevant. Leave a blank line, then \
-                 show the method in numbered steps, one per line. Use the actual values \
-                 or clues from the selection.",
+                 show the method in numbered steps. Start each step on a new line with a \
+                 number and a period. Keep each step focused on one idea. Use the actual \
+                 values or clues from the selection.",
                 match self.length {
                     Minimal => "Use just 1-2 short steps showing the key operation or evidence.",
                     Balanced => "Usually use 2-4 short steps. Show what changes at each step \
@@ -169,8 +170,9 @@ impl Task {
                  specific detail in the selection.",
                 match self.length {
                     Minimal => "Use 1-2 sentences with the key reason.",
-                    Balanced => "Aim for 4-6 sentences in short paragraphs. Define any \
-                        essential term in context. Use a small example or walk through one part \
+                    Balanced => "Aim for 4-6 sentences in two short paragraphs separated \
+                        by a blank line. Define any essential term in context. \
+                        Use a small example or walk through one part \
                         of the selection to show what the idea means in practice.",
                     Detailed => "Build up from the key terms in a few short paragraphs. \
                         Walk through a concrete example, explain the connections and point out \

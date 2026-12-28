@@ -4,7 +4,7 @@
 
 **Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose a task. Ask follow-up questions, translate the selection or give SSAI your own instructions. **Read text** works offline, even when the text in a window or image cannot be selected.
 
-SSAI is a native Windows tray app written in Rust. The **918.5 KiB** portable x64 build of v0.8.1 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+SSAI is a native Windows tray app written in Rust. The **936.5 KiB** portable x64 build of v0.8.2 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
 
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
@@ -41,7 +41,9 @@ SSAI is a native Windows tray app written in Rust. The **918.5 KiB** portable x6
 
 ### Working with an answer
 
-**Follow-ups.** Type a [question below an AI answer](docs/question.png) and press <kbd>Enter</kbd> or click the up arrow. Scroll up to read the conversation. Resize the [answer window](docs/answer.png) from any edge. **Copy answer** copies the latest response. **Stop** ends local streaming. **Retry** (<kbd>Ctrl</kbd> + <kbd>R</kbd>) repeats the current request. A new selection or closing the window clears the conversation.
+**Reading a solution.** Solve highlights the result and separates [each numbered step](docs/steps.png). Wrapped lines and calculations line up under the step text. The window opens wider when space allows. **Copy answer** gives you the latest response as plain text.
+
+**Follow-ups.** Type a [question below an AI answer](docs/question.png) and press <kbd>Enter</kbd> or click the up arrow. Scroll up to read the conversation. Resize the [answer window](docs/answer.png) from any edge. **Stop** ends local streaming. **Retry** (<kbd>Ctrl</kbd> + <kbd>R</kbd>) repeats the current request. A new selection or closing the window clears the conversation.
 
 **Math.** SSAI streams [selectable Unicode](docs/math.png) and lays out standalone fractions, integrals, matrices and radicals when the answer finishes. Use **Text** to select a passage and **Math** to return to the formatted view. Wide or unsupported formulas use the text version. Code and OCR stay literal. Verify important answers and check OCR for misread symbols.
 
@@ -111,7 +113,7 @@ Default tests use synthetic images, simulated streams and a loopback HTTP server
 
 | Source | Responsibility |
 | --- | --- |
-| [UI](src/ui.rs) · [Panel](src/panel.rs) · [Drawing](src/paint.rs) | Window lifecycle, global shortcut, tray, DPI-aware layout and rendering |
+| [UI](src/ui.rs) · [Panel](src/panel.rs) · [Answer reader](src/ui/reader.rs) · [Drawing](src/paint.rs) | Window lifecycle, global shortcut, tray, DPI-aware layout and rendering |
 | [Capture](src/capture.rs) · [OCR](src/ocr.rs) | Desktop buffers, selection geometry and local recognition |
 | [AI](src/ai.rs) · [Formatting](src/answer.rs) · [Math layout](src/answer/layout.rs) | PNG encoding, provider requests, conversation context, streamed responses and math |
 | [Settings](src/settings.rs) | Preferences and Windows Credential Manager |

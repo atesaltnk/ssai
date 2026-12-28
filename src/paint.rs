@@ -17,6 +17,7 @@ pub const HOVER: u32 = 0x333843;
 pub const LINE: u32 = 0x2d3038;
 pub const OUTLINE: u32 = 0x404551;
 pub const INK: u32 = 0xffffff;
+pub const PROSE: u32 = 0xe0e5ed;
 pub const SUB: u32 = 0xb4bbc7;
 pub const SCROLL_THUMB: u32 = 0x768092;
 pub const BLUE: u32 = 0x83beff;
@@ -173,12 +174,18 @@ impl Drop for Buffer {
 
 pub struct Font(pub HFONT);
 impl Font {
+    pub fn prose(dpi: u32) -> Self {
+        Self::create(17, w!("Segoe UI"), 400, dpi)
+    }
     pub fn new(size: i32, bold: bool, dpi: u32) -> Self {
         let (face, weight) = if bold {
             (w!("Segoe UI"), 700)
         } else {
             (w!("Segoe UI Semibold"), 600)
         };
+        Self::create(size, face, weight, dpi)
+    }
+    fn create(size: i32, face: *const u16, weight: i32, dpi: u32) -> Self {
         unsafe {
             Self(CreateFontW(
                 -px(size, dpi),
@@ -325,7 +332,7 @@ impl Canvas {
             assert!((group.x - bounds.x - (bounds.right() - group.right())).abs() <= 1);
         }
     }
-    fn draw_text(&self, rect: R, text: &str, font: Font, color: u32, align: u32) {
+    pub fn draw_text(&self, rect: R, text: &str, font: Font, color: u32, align: u32) {
         unsafe {
             let old = SelectObject(self.dc, font.0);
             SetBkMode(self.dc, TRANSPARENT as _);

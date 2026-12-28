@@ -1,6 +1,7 @@
-//! A narrow thumb beside the native EDIT. The control still owns wrapping,
+//! A narrow thumb beside the native text control. It still owns wrapping,
 //! selection, caret movement and the actual scroll position.
 use super::*;
+use crate::answer::LEADING;
 
 #[derive(Default)]
 pub(super) struct Scrollbar {
@@ -14,6 +15,8 @@ struct Thumb {
     top: i32,
     height: i32,
     travel: i32,
+    first: i32,
+    page: i32,
     last: i32,
 }
 
@@ -27,11 +30,14 @@ impl Thumb {
             .max(px(28, dpi))
             .min(track.h - 1);
         let travel = track.h - height;
-        let top = track.y + scale(first.clamp(0, last), travel, last);
+        let first = first.clamp(0, last);
+        let top = track.y + scale(first, travel, last);
         Some(Self {
             top,
             height,
             travel,
+            first,
+            page,
             last,
         })
     }
@@ -70,16 +76,20 @@ pub(super) unsafe extern "system" fn edit_proc(
 
 impl App {
     pub(super) unsafe fn measure_scroll_page(&mut self) {
-        let mut area = RECT::default();
-        SendMessageW(self.text, EM_GETRECT, 0, (&mut area as *mut RECT) as _);
-        let dc = GetDC(self.text);
-        let font = SendMessageW(self.text, WM_GETFONT, 0, 0);
-        let old = SelectObject(dc, font as _);
-        let mut metrics = TEXTMETRICW::default();
-        GetTextMetricsW(dc, &mut metrics);
-        SelectObject(dc, old);
-        ReleaseDC(self.text, dc);
-        self.scroll.page = ((area.bottom - area.top) / metrics.tmHeight.max(1)).max(1);
+        if self.styled() {
+            self.scroll.page = (self.view.answer_rect().h / px(LEADING, self.view.dpi)).max(1);
+        } else {
+            let mut area = RECT::default();
+            SendMessageW(self.text, EM_GETRECT, 0, (&mut area as *mut RECT) as _);
+            let dc = GetDC(self.text);
+            let font = SendMessageW(self.text, WM_GETFONT, 0, 0);
+            let old = SelectObject(dc, font as _);
+            let mut metrics = TEXTMETRICW::default();
+            GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, old);
+            ReleaseDC(self.text, dc);
+            self.scroll.page = ((area.bottom - area.top) / metrics.tmHeight.max(1)).max(1);
+        }
         if self.view.editing || !self.view.has_output() {
             self.scroll.hot = false;
             self.scroll.grab = None;
@@ -99,22 +109,24 @@ impl App {
         if !self.has_output() {
             return None;
         }
-        if self.view.pretty {
-            return Thumb::new(
-                self.view.scroll_gutter(),
-                self.view.dpi,
-                self.view.answer_rect().h,
-                self.math.height(),
-                self.math.offset,
-            );
-        }
-        Thumb::new(
-            self.view.scroll_gutter(),
-            self.view.dpi,
-            self.scroll.page,
-            SendMessageW(self.text, EM_GETLINECOUNT, 0, 0) as i32,
-            self.first_line(),
-        )
+        // The plain EDIT scrolls by line. Both variable-height views use pixels.
+        let track = self.view.scroll_gutter();
+        let (page, total, first) = if self.view.pretty {
+            (track.h, self.math.height(), self.math.offset)
+        } else if self.styled() {
+            (
+                track.h,
+                reader::height(self.panel),
+                reader::offset(self.text),
+            )
+        } else {
+            (
+                self.scroll.page,
+                SendMessageW(self.text, EM_GETLINECOUNT, 0, 0) as i32,
+                self.first_line(),
+            )
+        };
+        Thumb::new(track, self.view.dpi, page, total, first)
     }
 
     pub(super) unsafe fn draw_scroll(&self, c: &Canvas) {
@@ -158,6 +170,11 @@ impl App {
             self.scroll_math(first);
             return;
         }
+        if self.styled() {
+            reader::scroll(self.text, first.clamp(0, last));
+            self.invalidate_scroll();
+            return;
+        }
         let change = first.clamp(0, last) - self.first_line();
         if change != 0 {
             SendMessageW(self.text, EM_LINESCROLL, 0, change as _);
@@ -187,11 +204,14 @@ impl App {
                 self.scroll.wheel -= delta * lines.min(self.scroll.page as u32) as i32;
                 let by = self.scroll.wheel / WHEEL_DELTA as i32;
                 self.scroll.wheel %= WHEEL_DELTA as i32;
-                if self.view.pretty {
-                    self.scroll_math(self.math.offset + by * px(24, self.view.dpi));
+                let step = if self.view.pretty {
+                    px(24, self.view.dpi)
+                } else if self.styled() {
+                    px(LEADING, self.view.dpi)
                 } else {
-                    self.scroll_to(self.first_line() + by, thumb.last);
-                }
+                    1
+                };
+                self.scroll_to(thumb.first + by * step, thumb.last);
                 return true;
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if track.has(x, y) => {
@@ -204,14 +224,7 @@ impl App {
                     self.invalidate_scroll();
                 } else {
                     let direction = if y < thumb.top { -1 } else { 1 };
-                    if self.view.pretty {
-                        self.scroll_math(self.math.offset + direction * track.h);
-                    } else {
-                        self.scroll_to(
-                            self.first_line() + direction * self.scroll.page,
-                            thumb.last,
-                        );
-                    }
+                    self.scroll_to(thumb.first + direction * thumb.page, thumb.last);
                 }
                 return true;
             }

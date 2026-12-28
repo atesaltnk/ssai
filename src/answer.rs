@@ -1,6 +1,74 @@
 //! Convert common model math to selectable text. Only incomplete markup waits
-//! for another token; text already shown in the native EDIT never moves.
+//! for another token. Keep layout separate from the text used by Copy answer.
 pub mod layout;
+
+pub const LEADING: i32 = 27;
+pub const BLOCK_GAP: i32 = 13;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Marker<'a> {
+    pub prefix: &'a str,
+    pub label: Option<&'a str>,
+    pub indent: i32,
+}
+
+/// Require whitespace after the marker so decimal values, negative numbers
+/// and version strings stay in the sentence.
+fn marker(line: &str) -> Option<Marker<'_>> {
+    let (prefix, indent) = if line.starts_with(['•', '-', '*']) {
+        (line.chars().next()?.len_utf8(), 13)
+    } else {
+        let n = line.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=3).contains(&n) || !line[n..].starts_with(['.', ')']) {
+            return None;
+        }
+        (n + 1, 10 * n as i32 + 10)
+    };
+    let (prefix, rest) = line.split_at(prefix);
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let label = rest
+        .find(':')
+        .filter(|&i| {
+            (1..=56).contains(&rest[..i].trim().chars().count()) && rest[i + 1..].starts_with(' ')
+        })
+        .map(|i| &rest[..=i]);
+    Some(Marker {
+        prefix,
+        label,
+        indent,
+    })
+}
+
+/// Shared by the selectable text and the native display-math view.
+pub struct Paragraph<'a> {
+    pub item: Option<Marker<'a>>,
+    pub indent: i32,
+    pub gap: i32,
+}
+
+impl<'a> Paragraph<'a> {
+    pub fn new(line: &'a str, previous: &str) -> Self {
+        let item = marker(line);
+        // Keep a calculation under the instruction that introduced it.
+        let indent = if item.is_none() && previous.trim_end().ends_with(':') {
+            marker(previous).map_or(0, |m| m.indent)
+        } else {
+            0
+        };
+        let gap = if previous.trim().is_empty() {
+            0
+        } else if item.is_some() {
+            BLOCK_GAP
+        } else if indent != 0 {
+            1
+        } else {
+            7
+        };
+        Self { item, indent, gap }
+    }
+}
 
 #[derive(Debug)]
 pub struct Formula {
@@ -557,6 +625,31 @@ W = −(4.0 kg)(9.8 m/s²)(5.0 m) ≈ −196 J ≈ −200 J";
         streamed.push_str(&formatter.push("", true));
         assert_eq!(streamed, expected);
         assert!(!formatter.pending());
+    }
+
+    #[test]
+    fn list_markers_keep_numbers_units_and_indented_code_literal() {
+        for line in [
+            "3.14 radians",
+            "-5 °C",
+            "2.0.1",
+            "  1. indented",
+            "2026. Report",
+            "x = 1.",
+        ] {
+            assert!(marker(line).is_none(), "{line}");
+        }
+        let first = marker("1. Bağları karşılaştır: HCl ve HF").unwrap();
+        assert_eq!(first.prefix, "1.");
+        assert_eq!(first.label, Some(" Bağları karşılaştır:"));
+        assert!(marker("10) Divide:").unwrap().indent > first.indent);
+        assert_eq!(marker("• 08:30").unwrap().label, None);
+        assert_eq!(marker("- 2 × 3").unwrap().prefix, "-");
+        let calc = Paragraph::new("5x = 25", "1. Subtract 7:");
+        let step = Paragraph::new("2. Divide by 5", "5x = 25");
+        assert_eq!(calc.indent, first.indent);
+        assert!(step.gap > calc.gap);
+        assert_eq!(Paragraph::new("2. Divide", "").gap, 0);
     }
 
     #[test]

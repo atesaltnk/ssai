@@ -1,7 +1,10 @@
 //! Native display math. The EDIT keeps a parallel, selectable Unicode version.
 //! Only complete expressions are typeset. Oversize or unsupported expressions
 //! fall back to the same readable text used by Copy answer.
-use super::{argument, atom, group, math, matrix, matrix_rows, symbol, Formula};
+use super::{
+    argument, atom, group, math, matrix, matrix_rows, symbol, Formula, Paragraph, BLOCK_GAP,
+    LEADING,
+};
 use crate::paint::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 
@@ -9,6 +12,7 @@ enum Mark {
     Text(String, i32),
     Rule,
     Paragraph(String),
+    Accent(String),
 }
 
 #[derive(Default)]
@@ -297,7 +301,7 @@ impl Page {
         let transcript = history();
         if !transcript.is_empty() {
             paragraph(c, &mut page, &transcript);
-            page.h += c.p(20);
+            page.h += c.p(BLOCK_GAP);
             if self.dpi == 0 {
                 self.offset = (page.h - c.p(50)).max(0);
             }
@@ -312,8 +316,8 @@ impl Page {
             };
             paragraph(c, &mut page, &text[cursor..formula.range.start]);
             let (x, h) = ((width - block.w) / 2, block.h);
-            page.put(block, x, page.h + c.p(6));
-            page.h += h + c.p(12);
+            page.put(block, x, page.h + c.p(10));
+            page.h += h + c.p(20);
             cursor = formula.range.end;
         }
         paragraph(c, &mut page, &text[cursor..]);
@@ -332,7 +336,10 @@ impl Page {
             }
             match kind {
                 Mark::Text(text, size) => c.text(a, text, *size, false, INK, DT_CENTER),
-                Mark::Paragraph(text) => c.text(a, text, 18, false, INK, DT_WORDBREAK),
+                Mark::Paragraph(text) => {
+                    c.draw_text(a, text, Font::prose(c.dpi), PROSE, DT_WORDBREAK)
+                }
+                Mark::Accent(text) => c.text(a, text, 17, true, BLUE, DT_WORDBREAK),
                 Mark::Rule => c.fill(a, INK),
             }
         }
@@ -347,23 +354,49 @@ fn paragraph(c: &Canvas, page: &mut Block, text: &str) {
     if text.is_empty() {
         return;
     }
-    let mut rect = r(0, 0, page.w, 0).rect();
-    let font = Font::new(18, false, c.dpi);
-    unsafe {
-        let old = SelectObject(c.dc, font.0);
-        DrawTextW(
-            c.dc,
-            wide(text).as_ptr(),
-            -1,
-            &mut rect,
-            DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL,
-        );
-        SelectObject(c.dc, old);
+    let font = Font::prose(c.dpi);
+    let bold = Font::new(17, true, c.dpi);
+    let mut previous = "";
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            page.h += c.p(BLOCK_GAP);
+            previous = "";
+            continue;
+        }
+        let style = Paragraph::new(line, previous);
+        previous = line;
+        let question = line.starts_with("You: ");
+        page.h += c.p(style.gap);
+        let (x, body) = if let Some(m) = style.item {
+            let x = c.p(m.indent);
+            page.marks
+                .push((r(0, page.h, x, c.p(LEADING)), Mark::Accent(m.prefix.into())));
+            (x, line[m.prefix.len()..].trim_start())
+        } else {
+            (c.p(style.indent), line)
+        };
+        let width = (page.w - x).max(1);
+        let mut rect = r(0, 0, width, 0).rect();
+        unsafe {
+            let old = SelectObject(c.dc, if question { bold.0 } else { font.0 });
+            DrawTextW(
+                c.dc,
+                wide(body).as_ptr(),
+                -1,
+                &mut rect,
+                DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL,
+            );
+            SelectObject(c.dc, old);
+        }
+        let height = (rect.bottom + c.p(2)).max(c.p(LEADING));
+        let mark = if question {
+            Mark::Accent(body.into())
+        } else {
+            Mark::Paragraph(body.into())
+        };
+        page.marks.push((r(x, page.h, width, height), mark));
+        page.h += height;
     }
-    let height = rect.bottom + c.p(2);
-    page.marks
-        .push((r(0, page.h, page.w, height), Mark::Paragraph(text.into())));
-    page.h += height;
 }
 
 #[cfg(test)]
