@@ -67,7 +67,22 @@ pub(super) unsafe extern "system" fn edit_proc(
     if msg == WM_NCDESTROY {
         RemoveWindowSubclass(hwnd, Some(edit_proc), id);
     }
+    // The plain EDIT creates a caret on focus and when its font changes.
+    // HideCaret is cumulative. Balance it when switching to editable OCR.
+    let read_only = || GetWindowLongW(hwnd, GWL_STYLE) & ES_READONLY != 0;
+    let was_read_only = msg == EM_SETREADONLY && read_only();
     let result = DefSubclassProc(hwnd, msg, wp, lp);
+    if matches!(msg, WM_SETFOCUS | WM_SETFONT | EM_SETREADONLY) && GetFocus() == hwnd {
+        match (was_read_only, read_only()) {
+            (false, true) => {
+                HideCaret(hwnd);
+            }
+            (true, false) => {
+                ShowCaret(hwnd);
+            }
+            _ => {}
+        }
+    }
     if matches!(msg, WM_PAINT | WM_KEYDOWN | WM_VSCROLL) {
         state(|app| app.invalidate_scroll());
     }

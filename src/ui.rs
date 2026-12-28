@@ -2267,6 +2267,47 @@ mod tests {
         app.hide();
     }
 
+    unsafe fn caret_visible(hwnd: HWND) -> bool {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as _,
+            ..Default::default()
+        };
+        let thread = GetWindowThreadProcessId(hwnd, null_mut());
+        assert_ne!(GetGUIThreadInfo(thread, &mut info), 0);
+        assert_eq!(info.hwndFocus, hwnd);
+        info.hwndCaret == hwnd && info.flags & GUI_CARETBLINKING != 0
+    }
+
+    unsafe fn check_output_caret(app: &mut App) {
+        let text = app.text;
+        let word = (57 << 16) | 85;
+        for point in [(12 << 16) | 10, word] {
+            SendMessageW(text, WM_LBUTTONDOWN, 1, point);
+            SendMessageW(text, WM_LBUTTONUP, 0, point);
+            assert!(!caret_visible(text), "click in {:?}", app.view.action);
+        }
+        SendMessageW(text, WM_LBUTTONDBLCLK, 1, word);
+        SendMessageW(text, WM_LBUTTONUP, 0, word);
+        let (from, to) = selection_range(text);
+        assert!(to > from as isize, "double-click should select a word");
+        app.append(" More text.");
+        assert_eq!(selection_range(text), (from, to));
+        SendMessageW(text, WM_KEYDOWN, VK_RIGHT as _, 0);
+        assert!(!caret_visible(text), "keyboard navigation");
+        app.focus(None);
+        app.focus(Some(Button::Text));
+        assert!(!caret_visible(text), "keyboard focus");
+        SendMessageW(text, EM_SETSEL, 0, 0);
+        assert!(!caret_visible(text), "selection change");
+        app.append(" More text.");
+        assert!(!caret_visible(text), "streaming");
+        for dpi in [120, 144, 192, 96] {
+            app.view.dpi = dpi;
+            app.move_controls();
+            assert!(!caret_visible(text), "{dpi} DPI in {:?}", app.view.action);
+        }
+    }
+
     unsafe fn check_new_actions(app: &mut App, dc: HDC) {
         use crate::settings::Length;
         app.view = Panel::new(Settings::default());
@@ -2357,12 +2398,7 @@ mod tests {
         ]));
         app.replies();
         render_answer(app, dc, "explain");
-        app.view.action = Some(Action::Solve);
-        app.view.answer.clear();
-        app.prepare_transcript();
-        app.job = Some(ai::fixture());
-        app.replies();
-        // Windows skips painting single-line edits with a hidden parent.
+        // Exercise Windows caret and selection behavior in a visible, offscreen panel.
         let style = GetWindowLongW(app.panel, GWL_EXSTYLE);
         SetWindowLongW(app.panel, GWL_EXSTYLE, WS_EX_TOOLWINDOW as _);
         SetWindowPos(
@@ -2374,7 +2410,35 @@ mod tests {
             485,
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
+        check_output_caret(app);
+        app.focus(None);
+        app.view.action = Some(Action::Read);
+        app.view.answer.clear();
+        app.prepare_transcript();
+        app.job = Some(ai::fixture_text(&[
+            "First line of text\nAnother line of text\nThird line of text",
+        ]));
+        app.replies();
+        check_output_caret(app);
+        app.view.action = Some(Action::Solve);
+        app.job = Some(ai::preview_fixture());
+        app.replies();
+        assert!(caret_visible(app.text), "editable OCR preview");
+        // Reapplying the same mode must not accumulate extra HideCaret calls.
+        SendMessageW(app.text, EM_SETREADONLY, 1, 0);
+        SendMessageW(app.text, EM_SETREADONLY, 1, 0);
+        assert!(!caret_visible(app.text), "returned to read-only output");
+        SendMessageW(app.text, EM_SETREADONLY, 0, 0);
+        assert!(caret_visible(app.text), "returned to editing");
+        app.focus(None);
+        app.view.preview = false;
+        app.view.failure.clear();
+        app.view.answer.clear();
+        app.prepare_transcript();
+        app.job = Some(ai::fixture());
+        app.replies();
         app.focus(Some(Button::Query));
+        assert!(caret_visible(app.query), "follow-up question");
         for ch in "Why subtract 7?".encode_utf16() {
             SendMessageW(app.query, WM_CHAR, ch as _, 1);
         }

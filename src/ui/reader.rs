@@ -2,7 +2,7 @@
 //! control. Paragraph and character formatting never enter the conversation.
 use super::*;
 use crate::answer::{rich_units, Emphasis, Paragraph, BLOCK_GAP, LEADING};
-use windows::Win32::UI::Controls::RichEdit as re;
+use windows::{core::Interface, Win32::UI::Controls::RichEdit as re};
 use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 pub(super) const ID: usize = 15;
@@ -64,6 +64,12 @@ unsafe fn create(panel: HWND) -> HWND {
             DestroyWindow(hwnd);
         }
         return null_mut();
+    }
+    // Rich Edit recreates its caret when the selection or font changes.
+    let mut ole: Option<re::IRichEditOle> = None;
+    SendMessageW(hwnd, re::EM_GETOLEINTERFACE, 0, (&mut ole as *mut _) as _);
+    if let Some(doc) = ole.and_then(|o| o.cast::<re::ITextDocument2>().ok()) {
+        let _ = doc.SetCaretType(re::tomNullCaret.0);
     }
     SendMessageW(hwnd, re::EM_SETBKGNDCOLOR, 0, bgr(BG) as _);
     SendMessageW(hwnd, re::EM_SETUNDOLIMIT, 0, 0);

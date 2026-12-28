@@ -35,6 +35,8 @@ Use 17-pixel Segoe UI Bold in white for [key phrases](docs/explain.png). Ask for
 
 `src/ui/reader.rs` loads Windows Rich Edit on demand. Apply formatting to plain Unicode text as it arrives. Keep the emphasis ranges separate from the text used for copying and conversation history. Preserve the selection and scroll position. Use the standard Windows edit control for translations, OCR and editable previews, and as a fallback when Rich Edit is unavailable.
 
+Hide the insertion caret in read-only output. Keep mouse selection, keyboard navigation and copying available. Show the normal Windows caret in editable OCR previews, follow-up questions and other input fields.
+
 `src/answer.rs` converts common math notation in streamed AI responses to Unicode before text reaches the native edit control. Keep selections stable by appending complete expressions. Break longer equations after a colon onto a separate line. Keep code spans, translations, local OCR and editable OCR previews literal. See [the physics example](docs/math.png).
 
 `src/answer/layout.rs` draws [standalone formulas](docs/math-display.png) in the completed answer. Use Rich Edit to measure and draw the formatted paragraphs between formulas. Center the numerator and denominator on their rule, size radicals to the operand, align matrix columns and place integral limits beside the sign. Keep the Unicode text for copying and for expressions that exceed the available width. Place the Text/Math switch at the lower left.
