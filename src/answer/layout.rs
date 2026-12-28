@@ -2,17 +2,70 @@
 //! Only complete expressions are typeset. Oversize or unsupported expressions
 //! fall back to the same readable text used by Copy answer.
 use super::{
-    argument, atom, group, math, matrix, matrix_rows, symbol, Formula, Paragraph, BLOCK_GAP,
-    LEADING,
+    argument, atom, group, math, matrix, matrix_rows, rich_units, symbol, Formula, Paragraph,
+    BLOCK_GAP, LEADING,
 };
 use crate::paint::*;
-use windows_sys::Win32::Graphics::Gdi::*;
+use windows::Win32::{Foundation::RECT, Graphics::Gdi::HDC, UI::Controls::RichEdit as re};
+use windows_sys::Win32::{
+    Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::SendMessageW,
+};
 
 enum Mark {
     Text(String, i32),
     Rule,
+    Rich(RichParagraph),
     Paragraph(String),
     Accent(String),
+}
+
+// Ask the same Rich Edit that holds the selectable answer to lay out the
+// prose between equations. This keeps mixed weights, font fallback and word
+// wrapping together without changing its selection or scroll position.
+struct RichParagraph {
+    reader: HWND,
+    range: re::CHARRANGE,
+}
+
+impl RichParagraph {
+    fn format(&self, c: &Canvas, area: R, draw: bool) -> Option<i32> {
+        let dpi = c.dpi as i32;
+        let rect = RECT {
+            right: area.w * 1440 / dpi,
+            bottom: 1440 * 2048,
+            ..Default::default()
+        };
+        let mut range = re::FORMATRANGE {
+            hdc: HDC(c.dc),
+            hdcTarget: HDC(c.dc),
+            rc: rect,
+            rcPage: rect,
+            chrg: self.range,
+        };
+        unsafe {
+            let saved = SaveDC(c.dc);
+            if saved == 0 {
+                return None;
+            }
+            // EM_FORMATRANGE works in twips and ignores the control's zoom.
+            let base = GetDeviceCaps(c.dc, LOGPIXELSY as _);
+            SetMapMode(c.dc, MM_ANISOTROPIC);
+            SetWindowExtEx(c.dc, base, base, std::ptr::null_mut());
+            SetViewportExtEx(c.dc, dpi, dpi, std::ptr::null_mut());
+            SetViewportOrgEx(c.dc, area.x, area.y, std::ptr::null_mut());
+            let end = SendMessageW(
+                self.reader,
+                re::EM_FORMATRANGE,
+                draw as _,
+                (&mut range as *mut _) as _,
+            );
+            // Free the formatting cache before the next DC or paragraph.
+            SendMessageW(self.reader, re::EM_FORMATRANGE, 0, 0);
+            RestoreDC(c.dc, saved);
+            (end >= self.range.cpMax as isize && range.rc.bottom > 0)
+                .then(|| (range.rc.bottom * dpi + 1439) / 1440)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -293,6 +346,7 @@ impl Page {
         width: i32,
         history: impl FnOnce() -> String,
         text: &str,
+        reader: HWND,
     ) {
         if self.dpi == c.dpi && self.body.w == width {
             return;
@@ -300,7 +354,7 @@ impl Page {
         let mut page = Block::new(width, 0);
         let transcript = history();
         if !transcript.is_empty() {
-            paragraph(c, &mut page, &transcript);
+            paragraph(c, &mut page, &transcript, reader, 0);
             page.h += c.p(BLOCK_GAP);
             if self.dpi == 0 {
                 self.offset = (page.h - c.p(50)).max(0);
@@ -308,19 +362,27 @@ impl Page {
         }
         self.dpi = c.dpi;
         let mut cursor = 0;
+        let mut start = rich_units(&transcript);
         for formula in &self.formulas {
             let Some(block) =
                 expression(c, &formula.source, 20, 0).filter(|b| b.w <= width && b.h > 0)
             else {
                 continue;
             };
-            paragraph(c, &mut page, &text[cursor..formula.range.start]);
+            paragraph(
+                c,
+                &mut page,
+                &text[cursor..formula.range.start],
+                reader,
+                start,
+            );
             let (x, h) = ((width - block.w) / 2, block.h);
             page.put(block, x, page.h + c.p(10));
             page.h += h + c.p(20);
+            start += rich_units(&text[cursor..formula.range.end]);
             cursor = formula.range.end;
         }
-        paragraph(c, &mut page, &text[cursor..]);
+        paragraph(c, &mut page, &text[cursor..], reader, start);
         self.body = page;
     }
 
@@ -336,6 +398,9 @@ impl Page {
             }
             match kind {
                 Mark::Text(text, size) => c.text(a, text, *size, false, INK, DT_CENTER),
+                Mark::Rich(paragraph) => {
+                    paragraph.format(c, a, true);
+                }
                 Mark::Paragraph(text) => {
                     c.draw_text(a, text, Font::prose(c.dpi), PROSE, DT_WORDBREAK)
                 }
@@ -349,11 +414,30 @@ impl Page {
     }
 }
 
-fn paragraph(c: &Canvas, page: &mut Block, text: &str) {
-    let text = text.trim_matches(['\r', '\n']);
+fn paragraph(c: &Canvas, page: &mut Block, text: &str, reader: HWND, start: usize) {
+    let trimmed = text.trim_start_matches(['\r', '\n']);
+    let start = start + rich_units(&text[..text.len() - trimmed.len()]);
+    let text = trimmed.trim_end_matches(['\r', '\n']);
     if text.is_empty() {
         return;
     }
+    if !reader.is_null() {
+        let block = RichParagraph {
+            reader,
+            range: re::CHARRANGE {
+                cpMin: start as _,
+                cpMax: (start + rich_units(text)) as _,
+            },
+        };
+        let mut area = r(0, page.h, page.w, 0);
+        if let Some(height) = block.format(c, area, false) {
+            area.h = height;
+            page.marks.push((area, Mark::Rich(block)));
+            page.h += height;
+            return;
+        }
+    }
+    // The standard EDIT fallback has no character formatting.
     let font = Font::prose(c.dpi);
     let bold = Font::new(17, true, c.dpi);
     let mut previous = "";
@@ -428,9 +512,9 @@ mod tests {
                     range: 0..plain.len(),
                     source: source.into(),
                 });
-                page.prepare(&c, b.w - 1, String::new, &plain);
+                page.prepare(&c, b.w - 1, String::new, &plain, std::ptr::null_mut());
                 assert!(matches!(&page.body.marks[..],[(_,Mark::Paragraph(line))] if *line==plain));
-                page.prepare(&c, b.w, String::new, &plain);
+                page.prepare(&c, b.w, String::new, &plain, std::ptr::null_mut());
                 assert!(page.body.marks.len() > 1);
             }
             ReleaseDC(std::ptr::null_mut(), dc);

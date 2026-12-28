@@ -53,6 +53,7 @@ struct App {
     prompt: HWND,
     query: HWND,
     conversation: ai::Conversation,
+    emphasis: crate::answer::Emphasis,
     answer_start: usize,
     math: crate::answer::layout::Page,
     scroll: scroll::Scrollbar,
@@ -416,6 +417,7 @@ impl App {
             prompt,
             query,
             conversation: Default::default(),
+            emphasis: Default::default(),
             answer_start: 0,
             math: Default::default(),
             scroll: scroll::Scrollbar::default(),
@@ -582,6 +584,7 @@ impl App {
                 output.w,
                 || self.conversation.transcript(),
                 &self.view.answer,
+                self.reader,
             );
             ReleaseDC(self.panel, dc);
             self.math.offset = self.math.offset.min((self.math.height() - output.h).max(0));
@@ -873,6 +876,7 @@ impl App {
     }
     unsafe fn clear_conversation(&mut self) {
         self.conversation = Default::default();
+        self.emphasis = Default::default();
         self.answer_start = 0;
         self.view.has_history = false;
         self.math = Default::default();
@@ -1063,6 +1067,7 @@ impl App {
         self.choose_output();
         SendMessageW(self.text, EM_SETREADONLY, 1, 0);
         let history = self.conversation.transcript();
+        self.emphasis.begin(&history);
         self.answer_start = if self.styled() {
             SetWindowTextW(self.text, w!(""));
             if history.is_empty() {
@@ -1073,6 +1078,8 @@ impl App {
                     &history,
                     0,
                     self.view.action == Some(Action::Solve),
+                    &self.emphasis,
+                    0,
                 )
             }
         } else {
@@ -1101,6 +1108,7 @@ impl App {
         SendMessageW(self.text, EM_LINESCROLL, 0, (line - 2).max(0) - first);
     }
     unsafe fn replies(&mut self) {
+        let format = self.formats_answers();
         let Some(job) = &mut self.job else { return };
         let mut complete = false;
         let mut update = String::new();
@@ -1135,12 +1143,9 @@ impl App {
                 }
             }
         }
-        if !self.view.preview
-            && self.view.action != Some(Action::Read)
-            && !(self.view.action == Some(Action::Translate)
-                && self.conversation.question.is_empty())
-        {
+        if format && !self.view.preview {
             update = job.display.push(&update, complete);
+            self.emphasis.extend(&mut job.display);
         }
         if update.is_empty() && !complete {
             return;
@@ -1204,6 +1209,8 @@ impl App {
                 &self.view.answer,
                 old_len,
                 self.view.action == Some(Action::Solve),
+                &self.emphasis,
+                self.emphasis.answer_byte,
             );
         } else {
             self.append_plain(update);
@@ -1426,6 +1433,7 @@ impl App {
             Run => {
                 if let Some(mut job) = self.job.take() {
                     let tail = job.display.push("", true);
+                    self.emphasis.extend(&mut job.display);
                     if !tail.is_empty() {
                         self.append(&tail);
                     }
@@ -2123,48 +2131,65 @@ mod tests {
         snapshot(&buf, name);
     }
 
-    unsafe fn check_reader(app: &mut App, dc: HDC) {
+    unsafe fn check_style(app: &App, needle: &str, size: i32, bold: bool, color: u32) {
+        use crate::answer::rich_units;
         use windows::Win32::UI::Controls::RichEdit as re;
 
+        let sample = field_text(app.text);
+        let at = rich_units(&sample[..sample.find(needle).unwrap()]);
+        let (start, end) = selection_range(app.text);
+        SendMessageW(app.text, EM_SETSEL, at, (at + rich_units(needle)) as _);
+        let mut font = re::CHARFORMATW {
+            cbSize: size_of::<re::CHARFORMATW>() as _,
+            ..Default::default()
+        };
+        SendMessageW(
+            app.text,
+            re::EM_GETCHARFORMAT,
+            re::SCF_SELECTION as _,
+            (&mut font as *mut _) as _,
+        );
+        assert!(
+            font.dwMask.contains(re::CFM_BOLD),
+            "mixed weights: {needle}"
+        );
+        assert_eq!(font.yHeight, size * 15, "{needle}");
+        assert_eq!(font.dwEffects.contains(re::CFE_BOLD), bold, "{needle}");
+        assert_eq!(font.crTextColor.0, bgr(color), "{needle}");
+        SendMessageW(app.text, EM_SETSEL, start, end);
+    }
+
+    unsafe fn check_reader(app: &mut App, dc: HDC) {
         app.view.editing = false;
         app.view.action = Some(Action::Solve);
         app.view.resized = Some(READING_SIZE);
         app.prepare_transcript();
         app.move_controls();
         assert!(app.styled());
-        let sample = "HF (hydrogen fluoride)\n\n\
-            1. Compare the molecules: HCl, HBr and HI have dipole interactions and London dispersion forces. The latter get stronger as the electron cloud gets larger.\n\
-            2. Look for hydrogen bonds: In HF, fluorine pulls electrons away from hydrogen. This lets hydrogen attract fluorine in a nearby molecule.\n\
-            3. Compare boiling points: Separating HF molecules takes more energy than separating HI molecules, even though HI is heavier.";
+        let sample = "**HF (hydrogen fluoride)**\n\n\
+            1. Dispersion forces: Larger electron clouds are easier to distort. This explains why the boiling point rises from HCl to HBr to HI.\n\
+            2. In HF, fluorine draws electrons away from hydrogen. The partially positive hydrogen forms **hydrogen bonds** with fluorine in nearby molecules.\n\
+            3. Separating HF molecules takes **more energy** than separating HI molecules. This gives HF the highest boiling point.";
+        let (tx, job) = ai::fixture_stream();
+        app.job = Some(job);
         for part in sample.split_inclusive(' ') {
-            app.append(part);
+            tx.send(Event::Token(part.into())).unwrap();
+            app.replies();
+            assert!(!app.view.answer.contains('*'));
         }
-        assert_eq!(field_text(app.text), sample.replace('\n', "\r\n"));
+        assert_eq!(app.view.answer, sample.replace("**", ""));
+        assert_eq!(field_text(app.text), app.view.answer.replace('\n', "\r\n"));
         for (needle, size, bold, color) in [
             ("HF (", 21, true, INK),
             ("1.", 17, true, BLUE),
-            ("Look for", 17, true, INK),
+            ("Dispersion forces:", 17, true, INK),
+            ("hydrogen bonds", 17, true, INK),
+            (" with fluorine", 17, false, PROSE),
             ("Separating", 17, false, PROSE),
+            ("more energy", 17, true, INK),
         ] {
-            let at = sample[..sample.find(needle).unwrap()]
-                .encode_utf16()
-                .count();
-            SendMessageW(app.text, EM_SETSEL, at, (at + 1) as _);
-            let mut font = re::CHARFORMATW {
-                cbSize: size_of::<re::CHARFORMATW>() as _,
-                ..Default::default()
-            };
-            SendMessageW(
-                app.text,
-                re::EM_GETCHARFORMAT,
-                re::SCF_SELECTION as _,
-                (&mut font as *mut _) as _,
-            );
-            assert_eq!(font.yHeight, size * 15, "{needle}");
-            assert_eq!(font.dwEffects.contains(re::CFE_BOLD), bold, "{needle}");
-            assert_eq!(font.crTextColor.0, bgr(color), "{needle}");
+            check_style(app, needle, size, bold, color);
         }
-        SendMessageW(app.text, EM_SETSEL, 0, 0);
         render_answer(app, dc, "steps");
         app.view.resized = Some(r(0, 0, 520, 558));
         render_answer(app, dc, "steps-compact");
@@ -2189,23 +2214,56 @@ mod tests {
             (bottom - (total - track.h)).abs() <= 2,
             "bottom {bottom}, height {total}"
         );
-        app.append("\n4) Check the units.");
-        assert_eq!(selection_range(app.text), (0, 2));
-        assert_eq!(reader::offset(app.text), bottom);
+        for token in ["\n4) Check the *", "*temperature units*", "*."] {
+            tx.send(Event::Token(token.into())).unwrap();
+            app.replies();
+            assert_eq!(selection_range(app.text), (0, 2));
+            assert_eq!(reader::offset(app.text), bottom);
+        }
+        tx.send(Event::Done).unwrap();
+        app.replies();
+        check_style(app, "temperature units", 17, true, INK);
         app.conversation.ask("Neden HF?".into(), &app.view.answer);
         app.view.answer.clear();
         app.prepare_transcript();
-        app.append("Çünkü HF molekülleri arasında hidrojen bağları oluşur.");
-        app.show_latest_answer();
+        app.job = Some(ai::fixture_text(&[
+            "Çünkü HF molekülleri arasında **hidrojen bağları** oluşur.",
+        ]));
+        app.replies();
         assert!(reader::offset(app.text) > 0);
         assert_eq!(selection_range(app.text).0, app.answer_start);
         assert!(field_text(app.text).ends_with(&app.view.answer));
+        check_style(app, "hidrojen bağları", 17, true, INK);
+        check_style(app, " oluşur.", 17, false, PROSE);
+        check_style(app, "more energy", 17, true, INK);
+        check_style(app, "You: Neden HF?", 17, true, BLUE);
         render_answer(app, dc, "steps-follow-up");
+        app.view.answer.clear();
+        app.prepare_transcript();
+        app.job = Some(ai::fixture_text(&[
+            "Çünkü HF molekülleri arasında hidrojen bağları oluşur.",
+        ]));
+        app.replies();
+        check_style(app, "hidrojen bağları", 17, false, PROSE);
+        check_style(app, "more energy", 17, true, INK);
         app.view.action = Some(Action::Translate);
         app.clear_conversation();
+        app.view.answer.clear();
         app.prepare_transcript();
         assert_eq!(app.text, app.plain);
         assert!(field_text(app.reader).is_empty());
+        let original = "**Literal** and `x**2`";
+        app.job = Some(ai::fixture_text(&[original]));
+        app.replies();
+        assert_eq!(field_text(app.text), original);
+        app.conversation.ask("Explain.".into(), &app.view.answer);
+        app.view.answer.clear();
+        app.prepare_transcript();
+        app.job = Some(ai::fixture_text(&["It means **squared**."]));
+        app.replies();
+        assert!(app.styled());
+        check_style(app, original, 17, false, PROSE);
+        check_style(app, "squared", 17, true, INK);
         app.hide();
     }
 
@@ -2261,9 +2319,9 @@ mod tests {
         app.view.reset_focus();
         app.prepare_transcript();
         app.job = Some(ai::fixture_text(&[
-            r"Integrate using the substitution u = x + 1.
+            r"1. Integrate using the **substitution** u = x + 1.
 \[\int_0^3 \frac{1}{\sqrt{x+1}}\,dx = 2\]
-The identity matrix leaves a vector unchanged.
+2. The **identity matrix** leaves a vector unchanged.
 \[I = \begin{bmatrix}1 & 0\\0 & 1\end{bmatrix}\]",
         ]));
         app.replies();
@@ -2283,6 +2341,8 @@ The identity matrix leaves a vector unchanged.
         app.view.dpi = 96;
         app.action(Button::MathMode);
         assert!(!app.view.pretty && field_text(app.text).contains("[1, 0; 0, 1]"));
+        check_style(app, "substitution", 17, true, INK);
+        check_style(app, "identity matrix", 17, true, INK);
         app.clear_conversation();
         app.view.answer.clear();
         app.prepare_transcript();
@@ -2290,10 +2350,10 @@ The identity matrix leaves a vector unchanged.
         app.view.action = Some(Action::Explain);
         app.job = Some(ai::fixture_text(&[
             "In 5x + 7 = 32, you multiply x by 5 and then add 7. To find x, undo those \
-             operations in reverse order.\n\n",
+             operations in **reverse order**.\n\n",
             "Subtracting 7 from both sides keeps them equal and leaves 5x = 25. \
              That means five equal groups of x total 25. Divide 25 by 5 to find the \
-             value of one group: x = 5.",
+             value of one group: **x = 5**.",
         ]));
         app.replies();
         render_answer(app, dc, "explain");
@@ -2334,7 +2394,7 @@ The identity matrix leaves a vector unchanged.
         app.view.answer.clear();
         app.prepare_transcript();
         app.job = Some(ai::fixture_text(&[
-            "Subtracting 7 cancels the +7 next to 5x. Doing it on both sides keeps the equation balanced.",
+            "Subtracting 7 cancels the +7 next to 5x. The equation stays balanced because you subtract it from **both sides**.",
         ]));
         app.replies();
         assert!(app.answer_start > 0 && app.view.has_history);
@@ -2788,7 +2848,7 @@ The identity matrix leaves a vector unchanged.
             app.prepare_transcript();
             app.view.answer.clear();
             SetWindowTextW(app.text, w!(""));
-            let literal = r"$x^2$ and \frac{a}{b}";
+            let literal = r"**Read** $x^2$ and \frac{a}{b}";
             app.job = Some(ai::fixture_text(&[literal]));
             app.replies();
             assert_eq!(field_text(app.text), literal);

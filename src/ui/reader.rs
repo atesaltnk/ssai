@@ -1,7 +1,7 @@
 //! Selectable AI answers. Only send plain Unicode to the system Rich Edit
 //! control. Paragraph and character formatting never enter the conversation.
 use super::*;
-use crate::answer::{Paragraph, BLOCK_GAP, LEADING};
+use crate::answer::{rich_units, Emphasis, Paragraph, BLOCK_GAP, LEADING};
 use windows::Win32::UI::Controls::RichEdit as re;
 use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
@@ -9,11 +9,18 @@ pub(super) const ID: usize = 15;
 const TWIPS: i32 = 15; // 1440 twips per inch / 96 logical pixels per inch
 
 impl App {
+    pub(super) fn formats_answers(&self) -> bool {
+        match self.view.action {
+            None | Some(Action::Read) => false,
+            Some(Action::Translate) => !self.conversation.question.is_empty(),
+            _ => true,
+        }
+    }
+
     // Keep tray startup, local OCR and editable previews on the plain EDIT.
     // Load the system library only when someone requests a formatted answer.
     pub(super) unsafe fn choose_output(&mut self) {
-        let styled = !self.view.preview
-            && !matches!(self.view.action, Some(Action::Read | Action::Translate));
+        let styled = !self.view.preview && self.formats_answers();
         if styled && self.reader.is_null() {
             self.reader = create(self.panel);
         }
@@ -168,9 +175,15 @@ unsafe fn paragraph(hwnd: HWND, at: usize, gap: i32, indent: i32, hanging: i32, 
     SendMessageW(hwnd, re::EM_SETPARAFORMAT, 0, (&format as *const _) as _);
 }
 
-/// Append the new suffix and update only the paragraphs it touches. Rich Edit
-/// positions count UTF-16 code units with a single CR for each paragraph.
-pub(super) unsafe fn append(hwnd: HWND, text: &str, old_len: usize, solve: bool) -> usize {
+/// Append the new suffix and update only the paragraphs it touches.
+pub(super) unsafe fn append(
+    hwnd: HWND,
+    text: &str,
+    old_len: usize,
+    solve: bool,
+    emphasis: &Emphasis,
+    base: usize,
+) -> usize {
     let (start, end) = selection_range(hwnd);
     let top = offset(hwnd);
     SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
@@ -181,8 +194,9 @@ pub(super) unsafe fn append(hwnd: HWND, text: &str, old_len: usize, solve: bool)
     SendMessageW(hwnd, EM_REPLACESEL, 0, wide(&added).as_ptr() as _);
     let last = selection_range(hwnd).0;
     let first = text[..old_len].rfind('\n').map_or(0, |i| i + 1);
-    let tail = text[first..].replace(['\r', '\0'], "");
-    let mut at = last.saturating_sub(tail.encode_utf16().count());
+    let tail = &text[first..];
+    let mut at = last.saturating_sub(rich_units(tail));
+    let mut byte = base + first;
     let mut previous = text[..first]
         .strip_suffix('\n')
         .unwrap_or("")
@@ -190,7 +204,7 @@ pub(super) unsafe fn append(hwnd: HWND, text: &str, old_len: usize, solve: bool)
         .next()
         .unwrap_or("");
     for line in tail.split('\n') {
-        let next = at + line.encode_utf16().count();
+        let next = at + rich_units(line);
         if line.trim().is_empty() {
             paragraph(hwnd, at, 0, 0, 0, BLOCK_GAP);
         } else {
@@ -210,23 +224,24 @@ pub(super) unsafe fn append(hwnd: HWND, text: &str, old_len: usize, solve: bool)
                 characters(hwnd, at, next, 17, true, BLUE);
             } else {
                 characters(hwnd, at, next, 17, false, PROSE);
+                let (mut pos, mut cursor) = (at, 0);
+                for span in emphasis.within(byte, line.len()) {
+                    let from = pos + rich_units(&line[cursor..span.start]);
+                    cursor = span.end;
+                    pos = from + rich_units(&line[span]);
+                    characters(hwnd, from, pos, 17, true, INK);
+                }
                 if let Some(marker) = style.item {
-                    let after = at + marker.prefix.encode_utf16().count();
+                    let after = at + rich_units(marker.prefix);
                     characters(hwnd, at, after, 17, true, BLUE);
                     if let Some(label) = marker.label {
-                        characters(
-                            hwnd,
-                            after,
-                            after + label.encode_utf16().count(),
-                            17,
-                            true,
-                            INK,
-                        );
+                        characters(hwnd, after, after + rich_units(label), 17, true, INK);
                     }
                 }
             }
         }
         previous = line;
+        byte += line.len() + 1;
         at = next + 1;
     }
     SendMessageW(hwnd, EM_SETSEL, start, end);

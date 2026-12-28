@@ -2,8 +2,48 @@
 //! for another token. Keep layout separate from the text used by Copy answer.
 pub mod layout;
 
+use std::ops::Range;
+
 pub const LEADING: i32 = 27;
 pub const BLOCK_GAP: i32 = 13;
+
+/// Rich Edit uses UTF-16 offsets with one CR per paragraph. The reader strips
+/// stray CR and NUL characters and turns each LF into one CR before insertion.
+pub fn rich_units(s: &str) -> usize {
+    s.encode_utf16().filter(|&u| u != 0 && u != 13).count()
+}
+
+/// UI-only byte ranges in the rendered transcript. The clipboard and provider
+/// context use the unmarked text. Each follow-up preserves the preceding prefix.
+#[derive(Default)]
+pub struct Emphasis {
+    pub answer_byte: usize,
+    spans: Vec<Range<usize>>,
+}
+
+impl Emphasis {
+    pub fn begin(&mut self, history: &str) {
+        self.answer_byte = history.len();
+        // A retry replaces just the latest answer.
+        self.spans
+            .truncate(self.spans.partition_point(|r| r.end <= self.answer_byte));
+    }
+
+    pub fn extend(&mut self, display: &mut AnswerText) {
+        let base = self.answer_byte;
+        self.spans
+            .extend(display.bold.drain(..).map(|r| base + r.start..base + r.end));
+    }
+
+    /// Return just the overlapping spans, relative to this piece of text.
+    pub fn within(&self, start: usize, len: usize) -> impl Iterator<Item = Range<usize>> + '_ {
+        let first = self.spans.partition_point(|r| r.end <= start);
+        self.spans[first..]
+            .iter()
+            .take_while(move |r| r.start < start + len)
+            .map(move |r| r.start.saturating_sub(start)..(r.end - start).min(len))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Marker<'a> {
@@ -72,7 +112,7 @@ impl<'a> Paragraph<'a> {
 
 #[derive(Debug)]
 pub struct Formula {
-    pub range: std::ops::Range<usize>,
+    pub range: Range<usize>,
     pub source: String,
 }
 
@@ -105,7 +145,9 @@ impl Formula {
 pub struct AnswerText {
     pending: String,
     written: usize,
+    previous: Option<char>,
     pub formulas: Vec<Formula>,
+    bold: Vec<Range<usize>>,
 }
 
 impl AnswerText {
@@ -123,9 +165,12 @@ impl AnswerText {
             end,
             &mut output,
             self.written,
+            self.previous,
             &mut self.formulas,
+            &mut self.bold,
         );
         self.written += output.len();
+        self.previous = self.pending[..used].chars().next_back().or(self.previous);
         self.pending.drain(..used);
         output
     }
@@ -136,7 +181,9 @@ fn prose(
     end: bool,
     out: &mut String,
     base: usize,
+    previous: Option<char>,
     formulas: &mut Vec<Formula>,
+    bold: &mut Vec<Range<usize>>,
 ) -> usize {
     let mut s = input;
     while !s.is_empty() {
@@ -172,9 +219,26 @@ fn prose(
             return input.len();
         }
         if let Some(body) = s.strip_prefix("**") {
-            if let Some((bold, rest)) = body.split_once("**") {
-                if !bold.is_empty() && bold.trim() == bold {
-                    prose(bold, true, out, base, formulas);
+            // A bare exponent such as x**2 + y**2 can span several tokens.
+            let left = input[..input.len() - s.len()]
+                .chars()
+                .next_back()
+                .or(previous);
+            if left.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, ')' | ']'))
+                && body.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '(' | '+' | '-'))
+            {
+                out.push_str("**");
+                s = body;
+                continue;
+            }
+            if let Some((phrase, rest)) = body.split_once("**") {
+                if !phrase.is_empty() && phrase.trim() == phrase {
+                    let from = base + out.len();
+                    prose(phrase, true, out, base, None, formulas, bold);
+                    let to = base + out.len();
+                    if to > from {
+                        bold.push(from..to);
+                    }
                     s = rest;
                     continue;
                 }
@@ -604,7 +668,7 @@ pub mod tests {
 
     pub const PHYSICS: &str = r"**C. −200 J**
 
-At terminal velocity, net force is zero, so air resistance force equals weight: $F_{\text{air}} = mg$. Work done by air resistance is negative as it opposes displacement: $W = -F_{\text{air}} \cdot d = -mgd$.
+At terminal velocity, **net force is zero**, so air resistance force equals weight: $F_{\text{air}} = mg$. Work done by air resistance is negative as it opposes displacement: $W = -F_{\text{air}} \cdot d = -mgd$.
 
 $W = -(4.0\,\text{kg})(9.8\,\text{m/s}^2)(5.0\,\text{m}) \approx -196\,\text{J} \approx -200\,\text{J}$";
     pub const DISPLAY: &str = "C. −200 J
@@ -625,6 +689,69 @@ W = −(4.0 kg)(9.8 m/s²)(5.0 m) ≈ −196 J ≈ −200 J";
         streamed.push_str(&formatter.push("", true));
         assert_eq!(streamed, expected);
         assert!(!formatter.pending());
+    }
+
+    #[test]
+    fn bold_offsets_follow_rendered_unicode_at_every_stream_boundary() {
+        let source = "🧪 Çözüm: **hidrojen bağları** önemlidir.\r\n\
+                      2. İvme **9.8 m/s^2** olur; **$x_0$** değişmez.";
+        let expected = "🧪 Çözüm: hidrojen bağları önemlidir.\r\n\
+                        2. İvme 9.8 m/s² olur; x₀ değişmez.";
+        check(source, expected);
+        for split in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
+            let mut stream = AnswerText::default();
+            let mut emphasis = Emphasis::default();
+            let mut plain = stream.push(&source[..split], false);
+            emphasis.extend(&mut stream);
+            plain.push_str(&stream.push(&source[split..], true));
+            emphasis.extend(&mut stream);
+            assert_eq!(plain, expected);
+            let bold: Vec<_> = emphasis.within(0, plain.len()).map(|r| &plain[r]).collect();
+            assert_eq!(
+                bold,
+                ["hidrojen bağları", "9.8 m/s²", "x₀"],
+                "split {split}"
+            );
+        }
+        assert_eq!(rich_units("🧪 Ç\r\n\0"), 5);
+    }
+
+    #[test]
+    fn retry_keeps_previous_emphasis_and_discards_only_the_replaced_answer() {
+        let mut emphasis = Emphasis::default();
+        let mut stream = AnswerText::default();
+        let first = stream.push("Bir **bağ**.", true);
+        emphasis.extend(&mut stream);
+        let history = format!("{first}\n\nYou: Neden?\n\n");
+        emphasis.begin(&history);
+        let mut reply = AnswerText::default();
+        let second = reply.push("İki **önemli\nsatır** var.", true);
+        emphasis.extend(&mut reply);
+        let line2 = second.find("satır").unwrap();
+        let bold: Vec<_> = emphasis
+            .within(history.len() + line2, second.len() - line2)
+            .map(|r| &second[line2..][r])
+            .collect();
+        assert_eq!(bold, ["satır"]);
+        emphasis.begin(&history);
+        assert_eq!(emphasis.spans.len(), 1);
+        assert_eq!(&history[emphasis.spans[0].clone()], "bağ");
+        emphasis.begin("");
+        assert!(emphasis.spans.is_empty());
+    }
+
+    #[test]
+    fn emphasis_does_not_parse_code_or_change_literal_asterisks() {
+        let mut stream = AnswerText::default();
+        let source = "Use `**literal**` and `x**2`.\n```python\nprint('**value**')\n```\n\
+                      **Result**: 2 * 3 = 6.";
+        let expected = "Use **literal** and x**2.\nprint('**value**')\nResult: 2 * 3 = 6.";
+        check(source, expected);
+        assert_eq!(stream.push(source, true), expected);
+        assert_eq!(stream.bold.len(), 1);
+        assert_eq!(&expected[stream.bold[0].clone()], "Result");
+        check("x**2 + y**2 = **25**", "x**2 + y**2 = 25");
+        check("(a + b)**(-1) and 2 ** 3", "(a + b)**(-1) and 2 ** 3");
     }
 
     #[test]

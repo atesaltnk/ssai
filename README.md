@@ -4,7 +4,7 @@
 
 **Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose a task. Ask follow-up questions, translate the selection or give SSAI your own instructions. **Read text** works offline, even when the text in a window or image cannot be selected.
 
-SSAI is a native Windows tray app written in Rust. The **936.5 KiB** portable x64 build of v0.8.2 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+SSAI is a native Windows tray app written in Rust. The **941.5 KiB** portable x64 build of v0.8.3 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
 
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
@@ -41,7 +41,7 @@ SSAI is a native Windows tray app written in Rust. The **936.5 KiB** portable x6
 
 ### Working with an answer
 
-**Reading a solution.** Solve highlights the result and separates [each numbered step](docs/steps.png). Wrapped lines and calculations line up under the step text. The window opens wider when space allows. **Copy answer** gives you the latest response as plain text.
+**Reading an answer.** Solve highlights the result and separates [each numbered step](docs/steps.png). Wrapped lines and calculations line up under the step text. SSAI asks the model to mark at most one key term, value or conclusion per paragraph or step. Marked phrases appear in **bold** in both Text and Math views. **Copy answer** copies the latest response as plain text without the emphasis markers.
 
 **Follow-ups.** Type a [question below an AI answer](docs/question.png) and press <kbd>Enter</kbd> or click the up arrow. Scroll up to read the conversation. Resize the [answer window](docs/answer.png) from any edge. **Stop** ends local streaming. **Retry** (<kbd>Ctrl</kbd> + <kbd>R</kbd>) repeats the current request. A new selection or closing the window clears the conversation.
 
