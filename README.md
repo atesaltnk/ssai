@@ -4,7 +4,7 @@
 
 **Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose a task. Ask follow-up questions, translate the selection or give SSAI your own instructions. **Read text** works offline, even when the text in a window or image cannot be selected.
 
-SSAI is a native Windows tray app written in Rust. The **917.5 KiB** portable x64 build of v0.8.0 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+SSAI is a native Windows tray app written in Rust. The **918.5 KiB** portable x64 build of v0.8.1 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
 
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
@@ -21,16 +21,16 @@ SSAI is a native Windows tray app written in Rust. The **917.5 KiB** portable x6
 
 | Key | Action | What you get | Processing |
 | :---: | --- | --- | --- |
-| `1` | **Solve** | Answer first, with steps when requested | Cloud |
-| `2` | **Explain** | The main idea and why it matters | Cloud |
-| `3` | **Brief info** | A short summary | Cloud |
+| `1` | **Solve** | [The answer first, followed by short numbered steps](docs/answer.png) | Cloud |
+| `2` | **Explain** | [How the idea works and why, using a concrete example](docs/explain.png) | Cloud |
+| `3` | **Brief info** | The main point and a useful detail | Cloud |
 | `4` | **Read text** | Selectable text in the original language | Windows OCR |
 | `5` | **Translate** | The text in your preferred language | Cloud |
 | `6` | **Custom** | An editable prompt for this selection | Cloud after confirmation |
 
 ### Settings → Answers
 
-- **Answer length:** Choose **Minimal** for just the result, **Balanced** for the default short answer or **Detailed** for more explanation. Balanced asks for up to 50, 35 and 16 words of prose for Solve, Explain and Brief info respectively. Length also applies to custom answers and follow-ups. Translation always requests the full text. Models can vary in length and accuracy.
+- **Answer length:** Starting in v0.8.1, **Balanced** (default) asks Solve for 2–4 short steps showing the key operation and intermediate result. One step is enough for simple problems. Explain aims for 4–6 sentences with an example, and Brief info uses 1–2 sentences. Choose **Minimal** for just the essential steps or **Detailed** for more context and a check of the solution. Length also applies to custom answers and follow-ups. Translation always requests the full text. Models can vary in length and accuracy.
 - **Translate to:** Pick a target language or keep **Default** to use the answer language from **General**. If that setting is **Match screenshot**, the default translation target is English.
 - **Custom prompt:** Save optional instructions here, or leave the field empty. Choose **Custom** after selecting an area, edit the instructions, then click **Send prompt** or press <kbd>Ctrl</kbd> + <kbd>Enter</kbd>. Edits in the [prompt window](docs/custom.png) apply to that selection only.
 

@@ -2106,6 +2106,20 @@ The identity matrix leaves a vector unchanged.
         app.clear_conversation();
         app.view.answer.clear();
         app.prepare_transcript();
+        app.view.reset_focus();
+        app.view.action = Some(Action::Explain);
+        app.job = Some(ai::fixture_text(&[
+            "In 5x + 7 = 32, you multiply x by 5 and then add 7. To find x, undo those \
+             operations in reverse order.\n\n",
+            "Subtracting 7 from both sides keeps them equal and leaves 5x = 25. \
+             That means five equal groups of x total 25. Divide 25 by 5 to find the \
+             value of one group: x = 5.",
+        ]));
+        app.replies();
+        render_answer(app, dc, "explain");
+        app.view.action = Some(Action::Solve);
+        app.view.answer.clear();
+        app.prepare_transcript();
         app.job = Some(ai::fixture());
         app.replies();
         // Windows skips painting single-line edits with a hidden parent.
@@ -2140,7 +2154,7 @@ The identity matrix leaves a vector unchanged.
         app.view.answer.clear();
         app.prepare_transcript();
         app.job = Some(ai::fixture_text(&[
-            "Subtract 7 to isolate the term with x.",
+            "Subtracting 7 cancels the +7 next to 5x. Doing it on both sides keeps the equation balanced.",
         ]));
         app.replies();
         assert!(app.answer_start > 0 && app.view.has_history);
@@ -2549,7 +2563,9 @@ The identity matrix leaves a vector unchanged.
             render_answer(&mut app, dc, "loading");
             app.replies();
             assert!(!app.view.busy);
-            assert!(field_text(app.text).starts_with("x = 5"));
+            let solution = field_text(app.text);
+            assert!(solution.starts_with("x = 5\r\n\r\n1. Subtract"));
+            assert!(solution.contains("\r\n2. Divide"));
             let mut app = check_resize(app, dc);
             app.view.resized = None;
             SendMessageW(app.text, EM_SETSEL, 0, 0);
