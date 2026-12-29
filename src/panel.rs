@@ -53,6 +53,7 @@ pub enum Button {
     GetKey,
     Key,
     Clear,
+    UndoKey,
     Save,
     New,
     Settings,
@@ -120,6 +121,7 @@ impl Button {
             GetKey => r(RIGHT - 128, 244, 128, 36),
             Key => r(KEY_BOX.x, KEY_BOX.y, KEY_BOX.w - 44, KEY_BOX.h),
             Clear => r(RIGHT - 40, KEY_BOX.y + 4, 36, 36),
+            UndoKey => r(RIGHT - 44, KEY_BOX.y + 4, 40, 36),
             Save => r(266, 421, 234, 44),
             New => r(MARGIN, 421, 234, 44),
             Run if panel.preview => r(234, 431, 120, 34),
@@ -157,11 +159,13 @@ pub struct Panel {
     pub error: String,
     pub hover: Option<Button>,
     pub focus: Option<Button>,
+    pub keyboard_focus: bool,
     pub pressed: Option<Button>,
     pub language_cursor: Option<usize>,
     pub maximized: Option<R>,
     pub resized: Option<R>,
-    pub copied: bool,
+    pub copy_result: Option<bool>,
+    pub activity_angle: i32,
     pub action: Option<Action>,
     pub busy: bool,
     pub needs_key: bool,
@@ -192,11 +196,13 @@ impl Panel {
             error: String::new(),
             hover: None,
             focus: None,
+            keyboard_focus: false,
             pressed: None,
             language_cursor: None,
             maximized: None,
             resized: None,
-            copied: false,
+            copy_result: None,
+            activity_angle: 0,
             action: None,
             busy: false,
             needs_key: false,
@@ -211,6 +217,7 @@ impl Panel {
         self.hover = None;
         self.pressed = None;
         self.focus = None;
+        self.keyboard_focus = false;
         self.language_cursor = None;
         self.recording = false;
         self.error.clear();
@@ -233,6 +240,8 @@ impl Panel {
                 ]);
                 if self.has_key || self.saved_key {
                     v.push(Clear);
+                } else if self.remove_key {
+                    v.push(UndoKey);
                 }
                 if self.draft.provider == Provider::Groq {
                     v.push(FreePlan);
@@ -362,6 +371,7 @@ impl Panel {
             && !self.answers
             && !self.has_key
             && !self.saved_key
+            && !self.remove_key
             && self.place(KEY_BOX).has(x, y)
         {
             return Some(Key);
@@ -448,7 +458,7 @@ impl Panel {
             c.text(
                 r(area.x, area.y, area.w, c.p(22)),
                 &format!(
-                    "Send instructions and {} to {}",
+                    "Send {} and prompt to {}",
                     if self.text_only.is_some() {
                         "text"
                     } else {
@@ -469,7 +479,16 @@ impl Panel {
                     &self.error,
                     13,
                     false,
-                    BLUE,
+                    WARNING,
+                    DT_LEFT,
+                );
+            } else {
+                let send = self.rect(SendPrompt);
+                c.note(
+                    r(area.x, send.y, send.x - area.x - c.p(8), send.h),
+                    "Ctrl + Enter to send",
+                    13,
+                    MUTED,
                     DT_LEFT,
                 );
             }
@@ -477,9 +496,10 @@ impl Panel {
         } else {
             self.result(c);
         }
-        if let Some(b) = self.focus {
-            if !matches!(b, Key | Text | Template | Query | Prompt)
+        if let Some(b) = self.focus.filter(|_| self.keyboard_focus) {
+            if !matches!(b, Key | Text | Template | Query | Prompt | Language)
                 && self.language_cursor.is_none()
+                && self.buttons().contains(&b)
             {
                 if b.is_caption() {
                     c.frame(self.rect(b).inset(c.p(3)), BLUE);
@@ -492,6 +512,21 @@ impl Panel {
         }
         if let Some(index) = self.language_cursor {
             self.languages(c, index);
+        }
+    }
+
+    pub fn action_mark(&self) -> R {
+        self.place(r(MARGIN, 14, 32, 32))
+    }
+
+    pub fn draw_mark(&self, c: &Canvas, a: R) {
+        let action = self.action.unwrap_or(Action::Explain);
+        c.surface(a, 9, 0x1b304f, 0x152640, 0x2a456a);
+        let icon = a.centered(c.p(21), c.p(21));
+        if self.busy {
+            c.activity(icon, self.activity_angle);
+        } else {
+            c.icon(icon, crate::capture::icon(action), BLUE);
         }
     }
 
@@ -511,14 +546,17 @@ impl Panel {
                     a,
                     label,
                     14,
-                    active,
-                    if active { BLUE } else { SUB },
+                    false,
+                    if active { INK } else { SUB },
                     DT_CENTER,
                 );
                 if active {
-                    c.fill(
-                        r(a.x + c.p(10), a.bottom() - c.p(2), a.w - c.p(20), c.p(2)),
+                    let w = c.label_width(label, 14);
+                    c.round(
+                        r(a.x + (a.w - w) / 2, a.bottom() - c.p(2), w, c.p(3)),
+                        2,
                         BLUE,
+                        None,
                     );
                 }
             }
@@ -532,11 +570,20 @@ impl Panel {
             }
         } else {
             let action = self.action.unwrap_or(Action::Explain);
+            let mark = self.action_mark();
+            self.draw_mark(c, mark);
+            let title_x = mark.right() + c.p(10);
+            let width = self.rect(Settings).x - title_x;
+            let size = if c.label_width(action.label(), 18) + c.p(4) <= width {
+                18
+            } else {
+                16
+            };
             c.text(
-                self.place(r(MARGIN, 0, 120, TITLE_HEIGHT)),
+                r(title_x, 0, width, c.p(TITLE_HEIGHT)),
                 action.label(),
-                18,
-                true,
+                size,
+                false,
                 INK,
                 DT_LEFT,
             );
@@ -588,17 +635,40 @@ impl Panel {
 
     fn input_border(&self, c: &Canvas, b: Button) {
         let a = self.rect(b);
-        c.round(
-            a,
-            9,
-            INPUT,
-            Some(if self.focus == Some(b) {
-                BLUE
-            } else if self.hover == Some(b) {
-                OUTLINE
+        self.field(c, a, b);
+    }
+
+    fn field(&self, c: &Canvas, a: R, b: Button) {
+        let edge = if self.focus == Some(b) && (b != Language || self.keyboard_focus) {
+            c.round(a.inset(-c.p(2)), 12, ACTIVE, None);
+            BLUE
+        } else if self.hover == Some(b) {
+            0x5b6b84
+        } else {
+            OUTLINE
+        };
+        c.round(a, 10, INPUT, Some(edge));
+    }
+
+    fn choice(&self, c: &Canvas, b: Button, label: &str, selected: bool) {
+        let a = self.rect(b);
+        if selected || self.hover == Some(b) {
+            let area = a.inset(c.p(3));
+            if self.pressed == Some(b) {
+                c.round(area, 7, ACTIVE, Some(ACTIVE_EDGE));
+            } else if selected {
+                c.surface(area, 7, 0x223f67, ACTIVE, ACTIVE_EDGE);
             } else {
-                LINE
-            }),
+                c.round(area, 7, RAISED, None);
+            }
+        }
+        c.text(
+            a,
+            label,
+            14,
+            false,
+            if selected { 0xbedbff } else { SUB },
+            DT_CENTER,
         );
     }
 
@@ -621,84 +691,62 @@ impl Panel {
     fn answer_settings(&self, c: &Canvas) {
         let s = |x, y, w, h| self.place(r(x, y, w, h));
         c.round(s(MARGIN, TITLE_HEIGHT, WIDTH, 112), 14, GROUP, Some(LINE));
-        c.fill(s(INNER, 116, RIGHT - INNER, 1), LINE);
-        c.text(
-            s(INNER, 70, 155, 36),
-            "Answer length",
-            15,
-            false,
-            INK,
-            DT_LEFT,
-        );
+        c.fill(s(LABEL, 116, RIGHT - LABEL, 1), LINE);
+        for (y, icon, label) in [
+            (70, Icon::Length, "Answer length"),
+            (126, Icon::Globe, "Translate to"),
+        ] {
+            c.icon(s(INNER, y + 8, 20, 20), icon, BLUE);
+            c.text(s(LABEL, y, 124, 36), label, 15, false, INK, DT_LEFT);
+        }
         c.round(self.place(LENGTH_BOX), 9, INPUT, Some(LINE));
         for option in Length::ALL {
-            let b = ChooseLength(option);
-            let a = self.rect(b);
-            let selected = self.draft.length == option;
-            let hot = self.hover == Some(b);
-            if selected || hot {
-                c.round(
-                    a.inset(c.p(3)),
-                    7,
-                    if selected { ACTIVE } else { GROUP },
-                    None,
-                );
-            }
-            c.text(
-                a,
+            self.choice(
+                c,
+                ChooseLength(option),
                 option.label(),
-                14,
-                selected,
-                if selected {
-                    BLUE
-                } else if hot {
-                    INK
-                } else {
-                    SUB
-                },
-                DT_CENTER,
+                self.draft.length == option,
             );
         }
-        c.text(
-            s(INNER, 126, 200, 36),
-            "Translate to",
-            15,
-            false,
-            INK,
-            DT_LEFT,
-        );
         self.language_field(c);
         c.round(s(MARGIN, 184, WIDTH, 178), 14, GROUP, Some(LINE));
+        c.icon(s(INNER, 199, 20, 20), Icon::Pencil, BLUE);
         c.text(
-            s(INNER, 190, 170, 38),
+            s(LABEL, 190, 150, 38),
             "Custom prompt",
             15,
             false,
             INK,
             DT_LEFT,
         );
-        c.text(
+        c.note(
             s(224, 190, 260, 38),
-            "Optional · saved on this PC",
+            "Optional · saved locally",
             13,
-            false,
             SUB,
             DT_RIGHT,
         );
         self.input_border(c, Template);
         let note = if !self.error.is_empty() {
             &self.error
+        } else if self.remove_key && !self.has_key {
+            "Saving removes your key. Go to General to undo."
         } else if self.needs_key {
             "Open General to add your provider key."
         } else {
-            "Custom lets you review and edit this prompt before sending."
+            "You can edit this prompt before sending each selection."
         };
-        c.text(
-            s(MARGIN, 371, WIDTH, 38),
+        let error = !self.error.is_empty() || self.needs_key || (self.remove_key && !self.has_key);
+        c.icon(
+            s(MARGIN, 381, 18, 18),
+            if error { Icon::Alert } else { Icon::Info },
+            if error { WARNING } else { MUTED },
+        );
+        c.note(
+            s(MARGIN + 26, 371, WIDTH - 26, 38),
             note,
             14,
-            false,
-            if self.error.is_empty() { SUB } else { BLUE },
+            if error { WARNING } else { SUB },
             DT_LEFT,
         );
         self.save_button(c);
@@ -747,7 +795,7 @@ impl Panel {
         ] {
             let row = self.rect(control);
             let column = r(self.content().x + c.p(INNER), row.y, c.p(20), row.h);
-            c.icon(column.centered(c.p(20), c.p(20)), icon, SUB);
+            c.icon(column.centered(c.p(20), c.p(20)), icon, BLUE);
             let left = self.content().x + c.p(LABEL);
             c.text(
                 r(left, row.y, row.x - left - c.p(8), row.h),
@@ -765,32 +813,7 @@ impl Panel {
         let provider = self.draft.provider;
         c.round(self.place(PROVIDER_BOX), 9, INPUT, Some(LINE));
         for option in [Provider::OpenRouter, Provider::Groq] {
-            let b = SelectProvider(option);
-            let a = self.rect(b);
-            let selected = provider == option;
-            let hot = self.hover == Some(b) || self.pressed == Some(b);
-            if selected || hot {
-                c.round(
-                    a.inset(c.p(3)),
-                    7,
-                    if selected { ACTIVE } else { GROUP },
-                    None,
-                );
-            }
-            c.text(
-                a,
-                option.name(),
-                14,
-                selected,
-                if selected {
-                    BLUE
-                } else if hot {
-                    INK
-                } else {
-                    SUB
-                },
-                DT_CENTER,
-            );
+            self.choice(c, SelectProvider(option), option.name(), provider == option);
         }
 
         let link = self.rect(GetKey);
@@ -801,7 +824,7 @@ impl Panel {
             r(link.x, link.y, link.w - c.p(24), link.h),
             "Get a free key",
             14,
-            true,
+            false,
             BLUE,
             DT_RIGHT,
         );
@@ -810,33 +833,40 @@ impl Panel {
             Icon::Arrow,
             BLUE,
         );
-        let border = if self.focus == Some(Key) {
-            BLUE
-        } else if self.hover == Some(Key) {
-            OUTLINE
-        } else {
-            LINE
-        };
         let field = self.place(KEY_BOX);
-        c.round(field, 9, INPUT, Some(border));
+        self.field(c, field, Key);
         if !self.has_key && self.focus != Some(Key) {
             let mut label = r(field.x + c.p(14), field.y, field.w - c.p(62), field.h);
             let hint = if self.saved_key {
                 c.icon(
                     r(label.x, field.y, c.p(18), field.h).centered(c.p(18), c.p(18)),
-                    Icon::Check,
-                    BLUE,
+                    Icon::Shield,
+                    SUCCESS,
                 );
                 label.x += c.p(26);
                 label.w -= c.p(26);
                 "Key saved in Windows"
+            } else if self.remove_key {
+                "Key marked for removal"
             } else {
                 "Paste your API key"
             };
-            c.text(label, hint, 14, false, SUB, DT_LEFT);
+            c.note(
+                label,
+                hint,
+                14,
+                if self.saved_key { PROSE } else { SUB },
+                DT_LEFT,
+            );
         }
         if self.has_key || self.saved_key {
             self.button(c, Clear, Icon::Close, "");
+        } else if self.remove_key {
+            let target = self.rect(UndoKey);
+            if self.hover == Some(UndoKey) {
+                c.round(target, 7, ACTIVE, None);
+            }
+            c.text(target, "Undo", 13, false, BLUE, DT_CENTER);
         }
         self.guidance(c);
         self.save_button(c);
@@ -861,15 +891,9 @@ impl Panel {
         let hot = self.hover == Some(Record) || self.pressed == Some(Record);
         let mut end = area.right();
         for name in self.draft.shortcut.label().rsplit(" + ") {
-            let width = (c.text_width(name, 13) + c.p(18)).max(c.p(30));
+            let width = (c.label_width(name, 12) + c.p(20)).max(c.p(32));
             let key = r(end - width, area.y, width, area.h).centered(width, c.p(28));
-            c.round(
-                key,
-                7,
-                if hot { HOVER } else { RAISED },
-                Some(if hot { BLUE } else { OUTLINE }),
-            );
-            c.text(key, name, 13, true, INK, DT_CENTER);
+            c.keycap(key, name, hot);
             end = key.x - c.p(6);
         }
     }
@@ -915,9 +939,15 @@ impl Panel {
         c.icon(
             symbol(note),
             if warning { Icon::Alert } else { Icon::Info },
-            if warning { BLUE } else { SUB },
+            if warning { WARNING } else { MUTED },
         );
-        c.text(label(note), line, 13, warning, color, DT_LEFT);
+        c.note(
+            label(note),
+            line,
+            14,
+            if warning { WARNING } else { color },
+            DT_LEFT,
+        );
         if provider == Provider::Groq {
             let on = self.groq_confirmed;
             let hot = self.hover == Some(FreePlan);
@@ -940,31 +970,21 @@ impl Panel {
             }
             c.text(
                 label(plan),
-                "This key uses the Groq Free plan.",
+                "I’m using the Groq Free plan.",
                 14,
                 false,
                 INK,
                 DT_LEFT,
             );
         } else {
-            let hint = if self.hover == Some(Record) {
-                "Click to change the shortcut."
-            } else if self.saved_key {
+            let hint = if self.saved_key || self.remove_key {
                 "Read text works offline."
             } else {
                 "Windows stores your key. Read text works offline."
             };
             let help = row(379);
-            c.icon(
-                symbol(help),
-                if self.hover == Some(Record) {
-                    Icon::Keyboard
-                } else {
-                    Icon::Read
-                },
-                SUB,
-            );
-            c.text(label(help), hint, 13, false, SUB, DT_LEFT);
+            c.icon(symbol(help), Icon::Read, MUTED);
+            c.note(label(help), hint, 14, SUB, DT_LEFT);
         }
     }
 
@@ -1007,7 +1027,14 @@ impl Panel {
         } else if self.busy && self.text_only.is_some() && self.answer.is_empty() {
             "Sending text only…"
         } else if self.busy && self.answer.is_empty() {
-            "Reading selection…"
+            match action {
+                Action::Read => "Reading text on this device…",
+                Action::Solve => "Solving the problem…",
+                Action::Explain => "Preparing an explanation…",
+                Action::Brief => "Finding the main points…",
+                Action::Translate => "Translating the selection…",
+                Action::Custom => "Working on your request…",
+            }
         } else if action != Action::Read && target != self.result_provider {
             match (target, self.text_only.is_some()) {
                 (Provider::Groq, false) => "Retry will send this image to Groq.",
@@ -1026,22 +1053,17 @@ impl Panel {
         let body = self.body();
         c.fill(r(area.x, c.p(TITLE_HEIGHT), area.w, 1), LINE);
         if self.show_status() {
-            c.text(
-                r(area.x, area.y, area.w, c.p(20)),
+            let waiting = self.busy && !self.has_history;
+            c.note(
+                r(area.x, area.y, area.w, c.p(if waiting { 36 } else { 20 })),
                 self.result_status(action),
-                13,
-                false,
-                if self.busy { BLUE } else { SUB },
+                if waiting { 16 } else { 14 },
+                if waiting { PROSE } else { SUB },
                 DT_LEFT,
             );
         }
         if self.preview {
-            c.round(
-                body,
-                10,
-                INPUT,
-                Some(if self.focus == Some(Text) { BLUE } else { LINE }),
-            );
+            self.field(c, body, Text);
         }
         if !self.failure.is_empty() {
             let top = if !self.has_output() {
@@ -1051,14 +1073,20 @@ impl Panel {
             };
             let message = r(body.x, top, body.w, area.bottom() - top + c.p(8));
             let icon = r(message.x, message.y + c.p(1), c.p(18), c.p(18));
-            c.icon(icon, Icon::Alert, BLUE);
+            c.icon(icon, Icon::Alert, WARNING);
             let text = r(
                 message.x + c.p(26),
                 message.y,
                 message.w - c.p(26),
                 message.h,
             );
-            c.text(text, &self.failure, 14, false, INK, DT_WORDBREAK);
+            c.draw_text(
+                text,
+                &self.failure,
+                Font::regular(14, c.dpi),
+                PROSE,
+                DT_WORDBREAK,
+            );
         }
         if self.failure == crate::ai::PRIVACY_MESSAGE && !self.has_output() {
             self.button(c, Privacy, Icon::Arrow, "Open privacy settings");
@@ -1067,51 +1095,81 @@ impl Panel {
             let input = self.rect(Query);
             let send = self.rect(Send);
             let box_rect = r(input.x, input.y, send.right() - input.x, input.h);
-            c.round(
-                box_rect,
-                10,
-                INPUT,
-                Some(if self.focus == Some(Query) {
-                    BLUE
-                } else {
-                    OUTLINE
-                }),
-            );
+            self.field(c, box_rect, Query);
             if !self.has_query && self.focus != Some(Query) {
-                c.text(
-                    input.inset(c.p(12)),
-                    "Ask a follow-up...",
+                c.note(
+                    r(input.x + c.p(12), input.y, input.w - c.p(18), input.h),
+                    "Ask a follow-up…",
                     15,
-                    false,
-                    SUB,
+                    MUTED,
                     DT_LEFT,
                 );
             }
             let enabled = self.has_query && !self.busy;
-            let color = if enabled {
-                primary_color(self.hover == Some(Send), self.pressed == Some(Send))
+            let face = send.centered(c.p(32), c.p(32));
+            if enabled {
+                c.button_face(
+                    face,
+                    8,
+                    true,
+                    self.hover == Some(Send),
+                    self.pressed == Some(Send),
+                );
             } else {
-                RAISED
-            };
-            c.round(send.centered(c.p(32), c.p(32)), 7, color, None);
+                c.round(face, 8, RAISED, None);
+            }
             c.icon(
-                send.centered(c.p(18), c.p(18)),
+                send.centered(c.p(20), c.p(20)),
                 Icon::Send,
-                if enabled { INK } else { SUB },
+                if enabled { INK } else { MUTED },
             );
         }
         if self.math_available {
             let a = self.rect(MathMode);
-            if self.hover == Some(MathMode) {
-                c.round(a, 8, RAISED, None);
-            }
+            c.round(
+                a,
+                8,
+                if self.hover == Some(MathMode) {
+                    ACTIVE
+                } else {
+                    GROUP
+                },
+                Some(LINE),
+            );
             c.text(
                 a,
                 if self.pretty { "Text" } else { "Math" },
                 14,
-                true,
+                false,
                 BLUE,
                 DT_CENTER,
+            );
+        } else if !self.preview {
+            let run = self.rect(Run);
+            let (icon, source) = if action == Action::Read {
+                (Icon::Shield, "On device")
+            } else {
+                (Icon::Cloud, self.result_provider.name())
+            };
+            let room = run.x - area.x - c.p(8);
+            let size = if room < c.p(80) { 12 } else { 13 };
+            let w = c.note_width(source, size) + 1;
+            let dx = if room >= w + c.p(24) {
+                c.icon(
+                    r(area.x, run.y, c.p(18), run.h).centered(c.p(18), c.p(18)),
+                    icon,
+                    MUTED,
+                );
+                c.p(24)
+            } else {
+                0
+            };
+            c.note(
+                r(area.x + dx, run.y, room - dx, run.h),
+                source,
+                size,
+                MUTED,
+                DT_LEFT,
             );
         }
         if self.busy {
@@ -1126,8 +1184,15 @@ impl Panel {
         }
         if self.preview {
             self.button(c, SendText, Icon::Arrow, "Send text only");
-        } else if self.copied {
-            self.button(c, Copy, Icon::Check, "Copied");
+        } else if let Some(success) = self.copy_result {
+            let a = self.rect(Copy);
+            if success {
+                c.surface(a, 8, 0x193a34, 0x112e29, 0x2e5f51);
+                c.action(a, Icon::Check, "Copied", SUCCESS);
+            } else {
+                c.round(a, 8, GROUP, Some(OUTLINE));
+                c.action(a, Icon::Alert, "Copy failed", WARNING);
+            }
         } else {
             self.button(
                 c,
@@ -1145,30 +1210,31 @@ impl Panel {
     fn button(&self, c: &Canvas, b: Button, icon: Icon, label: &str) {
         let a = self.rect(b);
         let hot = self.hover == Some(b);
-        let pressed = self.pressed == Some(b);
+        let pressed = hot && self.pressed == Some(b);
         let primary = matches!(b, Save | Copy | SendText | SendPrompt);
         let small = matches!(b, Settings | Clear | Return);
-        let (fill, ink) = if b == Copy && self.answer.is_empty() {
-            (GROUP, SUB)
-        } else if primary {
-            (primary_color(hot, pressed), INK)
-        } else if pressed {
-            (ACTIVE, BLUE)
-        } else if hot {
-            (HOVER, INK)
+        let radius = if self.editing { 10 } else { 8 };
+        let ink = if b == Copy && self.answer.is_empty() {
+            c.round(a, radius, GROUP, Some(LINE));
+            MUTED
         } else if small {
-            (0, SUB)
+            if hot {
+                c.round(a, radius, if pressed { ACTIVE } else { RAISED }, None);
+            }
+            if hot {
+                INK
+            } else {
+                SUB
+            }
         } else {
-            (RAISED, INK)
+            c.button_face(a, radius, primary, hot, pressed);
+            if primary {
+                INK
+            } else {
+                PROSE
+            }
         };
-        if fill != 0 {
-            c.round(
-                a,
-                if self.editing { 10 } else { 8 },
-                fill,
-                (!primary && !small).then_some(OUTLINE),
-            );
-        }
+        let a = a.shift(0, i32::from(pressed));
         if label.is_empty() {
             let size = c.p(if b == Clear { 16 } else { 20 });
             c.icon(a.centered(size, size), icon, ink);

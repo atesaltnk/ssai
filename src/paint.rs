@@ -9,22 +9,26 @@ use windows_sys::{
     },
 };
 
-pub const BG: u32 = 0x0c0d10;
-pub const INPUT: u32 = 0x090a0d;
-pub const GROUP: u32 = 0x181a1f;
-pub const RAISED: u32 = 0x252830;
-pub const HOVER: u32 = 0x333843;
-pub const LINE: u32 = 0x2d3038;
-pub const OUTLINE: u32 = 0x404551;
+pub const BG: u32 = 0x0e1015;
+pub const INPUT: u32 = 0x101319;
+pub const GROUP: u32 = 0x181b22;
+pub const RAISED: u32 = 0x242932;
+pub const HOVER: u32 = 0x303744;
+pub const LINE: u32 = 0x2a303a;
+pub const OUTLINE: u32 = 0x3c4554;
 pub const INK: u32 = 0xffffff;
 pub const PROSE: u32 = 0xe0e5ed;
-pub const SUB: u32 = 0xb4bbc7;
-pub const SCROLL_THUMB: u32 = 0x768092;
-pub const BLUE: u32 = 0x83beff;
-pub const PRIMARY: u32 = 0x1967e0;
-pub const PRIMARY_HOVER: u32 = 0x2370e6;
-pub const PRIMARY_DOWN: u32 = 0x1253b9;
-pub const ACTIVE: u32 = 0x172f50;
+pub const SUB: u32 = 0xb3bdcb;
+pub const MUTED: u32 = 0x98a5ba;
+pub const SCROLL_THUMB: u32 = 0x70809b;
+pub const BLUE: u32 = 0x8abbff;
+pub const PRIMARY: u32 = 0x2263db;
+pub const PRIMARY_HOVER: u32 = 0x286ce2;
+pub const PRIMARY_DOWN: u32 = 0x164eb3;
+pub const ACTIVE: u32 = 0x1c3458;
+pub const ACTIVE_EDGE: u32 = 0x335583;
+pub const SUCCESS: u32 = 0x7ce2b2;
+pub const WARNING: u32 = 0xffc486;
 pub const SELECT_EDGE: u32 = 0x3396ff;
 pub const SELECT_TINT: u32 = 0x63baff;
 
@@ -175,7 +179,10 @@ impl Drop for Buffer {
 pub struct Font(pub HFONT);
 impl Font {
     pub fn prose(dpi: u32) -> Self {
-        Self::create(17, w!("Segoe UI"), 400, dpi)
+        Self::regular(17, dpi)
+    }
+    pub fn regular(size: i32, dpi: u32) -> Self {
+        Self::create(size, w!("Segoe UI"), 400, dpi)
     }
     pub fn new(size: i32, bold: bool, dpi: u32) -> Self {
         let (face, weight) = if bold {
@@ -244,6 +251,9 @@ pub enum Icon {
     Layers,
     Info,
     Alert,
+    Cloud,
+    Shield,
+    Length,
 }
 
 pub struct Canvas {
@@ -279,11 +289,19 @@ impl Canvas {
         }
     }
     pub fn text_width(&self, text: &str, size: i32) -> i32 {
+        self.measure(text, Font::new(size, true, self.dpi))
+    }
+    pub fn label_width(&self, text: &str, size: i32) -> i32 {
+        self.measure(text, Font::new(size, false, self.dpi))
+    }
+    pub fn note_width(&self, text: &str, size: i32) -> i32 {
+        self.measure(text, Font::regular(size, self.dpi))
+    }
+    fn measure(&self, text: &str, font: Font) -> i32 {
         if text.is_empty() {
             return 0;
         }
         unsafe {
-            let font = Font::new(size, true, self.dpi);
             let old = SelectObject(self.dc, font.0);
             let label = wide(text);
             let mut extent = windows_sys::Win32::Foundation::SIZE::default();
@@ -296,6 +314,15 @@ impl Canvas {
             SelectObject(self.dc, old);
             extent.cx
         }
+    }
+    pub fn note(&self, rect: R, text: &str, size: i32, color: u32, align: u32) {
+        self.draw_text(
+            rect.shift(0, -self.p(1)),
+            text,
+            Font::regular(size, self.dpi),
+            color,
+            align,
+        );
     }
     pub fn text(&self, rect: R, text: &str, size: i32, bold: bool, color: u32, align: u32) {
         if text.is_empty() {
@@ -314,15 +341,15 @@ impl Canvas {
     // after scaling so all buttons share the same center at fractional DPI.
     pub fn action(&self, bounds: R, icon: Icon, label: &str, color: u32) {
         let compact = bounds.h <= self.p(34);
-        let size = self.p(if compact { 16 } else { 18 });
-        let gap = self.p(if compact { 6 } else { 7 });
-        let font = if compact { 13 } else { 14 };
-        let width = self.text_width(label, font);
+        let size = self.p(if compact { 17 } else { 18 });
+        let gap = self.p(if compact { 6 } else { 8 });
+        let font = 14;
+        let width = self.label_width(label, font);
         let group = bounds.centered(size + gap + width, bounds.h);
         let symbol = r(group.x, group.y, size, group.h);
         self.icon(symbol.centered(size, size), icon, color);
         let text = r(symbol.right() + gap, group.y, width + 1, group.h);
-        self.text(text, label, font, true, color, DT_LEFT);
+        self.text(text, label, font, false, color, DT_LEFT);
         #[cfg(test)]
         {
             assert!(
@@ -348,7 +375,43 @@ impl Canvas {
         }
     }
     pub fn round(&self, rect: R, radius: i32, color: u32, border: Option<u32>) {
-        self.round_path(rect, radius, Some(0xff000000 | color), border);
+        let fill = 0xff000000 | color;
+        self.round_path(rect, radius, Some((fill, fill)), border);
+    }
+    pub fn surface(&self, rect: R, radius: i32, top: u32, bottom: u32, edge: u32) {
+        self.round_path(
+            rect,
+            radius,
+            Some((0xff000000 | top, 0xff000000 | bottom)),
+            Some(edge),
+        );
+    }
+    pub fn keycap(&self, rect: R, label: &str, active: bool) {
+        let (top, bottom, edge, ink) = if active {
+            (0x326fde, 0x225cc2, 0x6397f2, INK)
+        } else {
+            (0x292f3a, 0x20252e, OUTLINE, PROSE)
+        };
+        self.surface(rect, 5, top, bottom, edge);
+        self.text(rect, label, 12, false, ink, DT_CENTER);
+    }
+    pub fn button_face(&self, a: R, radius: i32, primary: bool, hot: bool, down: bool) {
+        if down {
+            self.round(
+                a,
+                radius,
+                if primary { PRIMARY_DOWN } else { GROUP },
+                Some(OUTLINE),
+            );
+        } else {
+            let (top, bottom, edge) = match (primary, hot) {
+                (true, true) => (PRIMARY_HOVER, PRIMARY, 0x5897ff),
+                (true, false) => (0x296be1, 0x1d59c9, 0x417ded),
+                (false, true) => (0x384151, HOVER, 0x535f70),
+                (false, false) => (0x292e39, 0x20242d, OUTLINE),
+            };
+            self.surface(a, radius, top, bottom, edge);
+        }
     }
     pub fn ring(&self, rect: R, radius: i32, color: u32) {
         self.round_path(rect, radius, None, Some(color));
@@ -360,12 +423,12 @@ impl Canvas {
             self.round_path(
                 rect.shift(0, self.p(3)).inset(-self.p(spread)),
                 radius + spread,
-                Some(alpha << 24),
+                Some((alpha << 24, alpha << 24)),
                 None,
             );
         }
     }
-    fn round_path(&self, rect: R, radius: i32, fill: Option<u32>, border: Option<u32>) {
+    fn round_path(&self, rect: R, radius: i32, fill: Option<(u32, u32)>, border: Option<u32>) {
         unsafe {
             let g = Graphic::new(self.dc);
             let mut path = null_mut();
@@ -385,11 +448,29 @@ impl Canvas {
                 gp::GdipAddPathArc(path, cx, cy, d, d, start, 90.);
             }
             gp::GdipClosePathFigure(path);
-            if let Some(argb) = fill {
-                let mut brush = null_mut();
-                gp::GdipCreateSolidFill(argb, &mut brush);
-                gp::GdipFillPath(g.0, brush.cast(), path);
-                gp::GdipDeleteBrush(brush.cast());
+            if let Some((top, bottom)) = fill {
+                let mut gradient = null_mut();
+                let brush = if top != bottom
+                    && gp::GdipCreateLineBrush(
+                        &gp::PointF { X: x, Y: y },
+                        &gp::PointF {
+                            X: x,
+                            Y: y + rect.h as f32,
+                        },
+                        top,
+                        bottom,
+                        gp::WrapModeTileFlipY,
+                        &mut gradient,
+                    ) == gp::Ok
+                {
+                    gradient.cast()
+                } else {
+                    let mut solid = null_mut();
+                    gp::GdipCreateSolidFill(top, &mut solid);
+                    solid.cast()
+                };
+                gp::GdipFillPath(g.0, brush, path);
+                gp::GdipDeleteBrush(brush);
             }
             if let Some(col) = border {
                 let pen = g.pen(col, 1.);
@@ -487,6 +568,26 @@ impl Canvas {
         }
     }
 
+    pub fn activity(&self, rect: R, angle: i32) {
+        unsafe {
+            let g = Graphic::new(self.dc);
+            let a = rect.inset(self.p(3));
+            for (color, sweep) in [(ACTIVE_EDGE, 360.), (BLUE, 108.)] {
+                let pen = g.pen(color, self.p(2) as f32);
+                gp::GdipDrawArc(
+                    g.0,
+                    pen,
+                    a.x as _,
+                    a.y as _,
+                    (a.w - 1) as _,
+                    (a.h - 1) as _,
+                    angle as f32,
+                    sweep,
+                );
+                gp::GdipDeletePen(pen);
+            }
+        }
+    }
     pub fn icon(&self, rect: R, icon: Icon, color: u32) {
         use Icon::*;
         let s = rect.w.min(rect.h) as f32 / 24.;
@@ -497,7 +598,7 @@ impl Canvas {
             let g = Graphic::new(self.dc);
             let width = match icon {
                 Check => (s * 3.1).max(1.8),
-                _ => (s * 1.9).max(1.35),
+                _ => (s * 2.).max(1.5),
             };
             let pen = g.pen(color, width);
             let points = |a: &[(i32, i32)]| {
@@ -526,6 +627,41 @@ impl Canvas {
                 gp::GdipDeleteBrush(brush.cast());
             };
             match icon {
+                Length => {
+                    for (v, end) in [(5, 21), (12, 17), (19, 12)] {
+                        line(&[(3, v), (end, v)]);
+                    }
+                }
+                Shield => {
+                    line(&[
+                        (12, 2),
+                        (21, 6),
+                        (20, 14),
+                        (17, 19),
+                        (12, 22),
+                        (7, 19),
+                        (4, 14),
+                        (3, 6),
+                        (12, 2),
+                    ]);
+                    line(&[(8, 12), (11, 15), (16, 9)]);
+                }
+                Cloud => {
+                    let arc = points(&[
+                        (7, 19),
+                        (0, 19),
+                        (0, 10),
+                        (5, 9),
+                        (7, 1),
+                        (17, 2),
+                        (18, 10),
+                        (24, 10),
+                        (24, 19),
+                        (18, 19),
+                    ]);
+                    gp::GdipDrawBeziers(g.0, pen, arc.as_ptr(), arc.len() as _);
+                    line(&[(7, 19), (18, 19)]);
+                }
                 Capture | Read => {
                     line(&[(3, 8), (3, 3), (8, 3)]);
                     line(&[(16, 3), (21, 3), (21, 8)]);

@@ -2,6 +2,7 @@
 //! thread-local borrow ends before default processing or window dragging.
 #[cfg(test)]
 mod benchmark;
+mod feedback;
 mod placement;
 mod reader;
 mod scroll;
@@ -60,6 +61,7 @@ struct App {
     math: crate::answer::layout::Page,
     scroll: scroll::Scrollbar,
     icons: ShellIcons,
+    tips: feedback::Tips,
     taskbar: u32,
     fonts: Option<(u32, [Font; 3])>,
     view: Panel,
@@ -68,7 +70,6 @@ struct App {
     screen: Option<Screen>,
     placement: Option<Placement>,
     previous: bool,
-    menu_down: Option<usize>,
     crop: Option<Arc<Crop>>,
     job: Option<Job>,
 }
@@ -385,6 +386,17 @@ impl App {
         for hwnd in [template, prompt, query] {
             SendMessageW(hwnd, EM_SETLIMITTEXT, settings::PROMPT_LIMIT, 0);
         }
+        for (hwnd, label) in [
+            (key, w!("Paste an API key")),
+            (
+                template,
+                w!("Example: Turn this selection into a checklist."),
+            ),
+            (prompt, w!("What should SSAI do with this?")),
+            (query, w!("Ask a follow-up…")),
+        ] {
+            SetWindowSubclass(hwnd, Some(feedback::cue), 1, label as _);
+        }
         if SetWindowSubclass(text, Some(scroll::edit_proc), 1, 0) == 0 {
             return Err("Could not initialize text scrolling.");
         }
@@ -405,6 +417,7 @@ impl App {
             math: Default::default(),
             scroll: scroll::Scrollbar::default(),
             icons,
+            tips: Default::default(),
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
             fonts: None,
             view: Panel::new(settings.clone()),
@@ -413,7 +426,6 @@ impl App {
             screen: None,
             placement: None,
             previous: false,
-            menu_down: None,
             crop: None,
             job: None,
         })
@@ -502,9 +514,9 @@ impl App {
         let dpi = self.view.dpi;
         if self.fonts.as_ref().is_none_or(|(old, _)| *old != dpi) {
             let fonts = [
-                Font::new(16, false, dpi),
+                Font::regular(16, dpi),
                 Font::prose(dpi),
-                Font::new(15, false, dpi),
+                Font::regular(15, dpi),
             ];
             for (hwnd, font) in [
                 (self.key, &fonts[0]),
@@ -668,9 +680,11 @@ impl App {
         self.sync_size();
     }
     unsafe fn sync_size(&mut self) {
+        self.tips.clear(self.panel);
         if IsIconic(self.panel) != 0 {
             return;
         }
+        self.start_activity();
         let mut client = RECT::default();
         if GetClientRect(self.panel, &mut client) == 0 || client.right <= 0 || client.bottom <= 0 {
             return;
@@ -721,6 +735,7 @@ impl App {
         }
     }
     unsafe fn show_settings(&mut self) {
+        self.tips.clear(self.panel);
         if self.screen.is_some() {
             self.end_overlay();
         }
@@ -816,6 +831,7 @@ impl App {
         }
         SetFocus(self.panel);
         self.layout_answer();
+        self.start_activity();
     }
     unsafe fn save(&mut self) -> Result<(), &'static str> {
         let key = field_text(self.key);
@@ -854,6 +870,9 @@ impl App {
         Ok(())
     }
     unsafe fn hide(&mut self) {
+        self.tips.clear(self.panel);
+        self.stop_activity();
+        KillTimer(self.panel, feedback::COPY);
         ShowWindow(self.panel, SW_HIDE);
         SetWindowTextW(self.key, w!(""));
         SetWindowTextW(self.text, w!(""));
@@ -898,11 +917,11 @@ impl App {
             return;
         }
         if self.previous {
+            self.tips.clear(self.panel);
             ShowWindow(self.panel, SW_HIDE);
             DwmFlush();
         }
         self.view.recording = false;
-        self.menu_down = None;
         self.screen = Screen::grab();
         let Some(s) = &self.screen else {
             self.show_settings();
@@ -934,7 +953,6 @@ impl App {
     }
     unsafe fn end_overlay(&mut self) {
         self.screen = None;
-        self.menu_down = None;
         ReleaseCapture();
         ShowWindow(self.overlay, SW_HIDE);
     }
@@ -942,6 +960,7 @@ impl App {
         self.end_overlay();
         if self.previous {
             ShowWindow(self.panel, SW_SHOW);
+            self.start_activity();
             SetForegroundWindow(self.panel);
             SetFocus(self.panel);
             redraw(self.panel);
@@ -971,7 +990,7 @@ impl App {
         self.view.answer.clear();
         self.view.failure.clear();
         self.view.busy = false;
-        self.view.copied = false;
+        self.view.copy_result = None;
         self.view.editing = false;
         self.view.composing = action == Action::Custom;
         SetWindowTextW(self.text, w!(""));
@@ -1030,7 +1049,7 @@ impl App {
         self.view.failure.clear();
         self.view.answer.clear();
         self.view.busy = true;
-        self.view.copied = false;
+        self.view.copy_result = None;
         self.view.preview = false;
         self.view.math_available = false;
         self.view.pretty = false;
@@ -1051,6 +1070,7 @@ impl App {
                 None
             }
         };
+        self.start_activity();
         self.layout_answer();
     }
     unsafe fn prepare_transcript(&mut self) {
@@ -1171,6 +1191,8 @@ impl App {
         }
         if complete {
             self.view.busy = false;
+            self.tips.clear(self.panel);
+            self.stop_activity();
             self.job = None;
         }
         if complete || first {
@@ -1190,8 +1212,8 @@ impl App {
         // when the reader is already partway through a long response.
         let old_len = self.view.answer.len();
         self.view.answer.push_str(update);
-        if self.view.copied {
-            self.view.copied = false;
+        if self.view.copy_result == Some(true) {
+            self.view.copy_result = None;
             redraw(self.panel);
         }
         if self.styled() {
@@ -1255,6 +1277,7 @@ impl App {
     }
     unsafe fn action(&mut self, b: Button) {
         use Button::*;
+        self.tips.clear(self.panel);
         self.view.recording = false;
         self.view.error.clear();
         match b {
@@ -1327,7 +1350,11 @@ impl App {
                 if self.view.draft.provider != provider {
                     self.load_provider(provider);
                 }
-                self.focus(Some(Key));
+                self.focus(Some(if self.view.keyboard_focus || self.view.saved_key {
+                    b
+                } else {
+                    Key
+                }));
             }
             FreePlan => self.view.groq_confirmed = !self.view.groq_confirmed,
             Privacy => {
@@ -1377,11 +1404,30 @@ impl App {
             Key | Text | Template | Prompt | Query => self.focus(Some(b)),
             Clear => {
                 SetWindowTextW(self.key, w!(""));
-                self.view.has_key = false;
-                self.view.remove_key |= self.view.saved_key;
-                self.view.saved_key = false;
-                self.view.groq_confirmed = false;
-                self.focus(Some(Key));
+                if self.view.has_key {
+                    // Discarding a typed replacement keeps the saved key.
+                    self.view.has_key = false;
+                } else if self.view.saved_key {
+                    self.view.remove_key = true;
+                    self.view.saved_key = false;
+                }
+                self.view.groq_confirmed =
+                    self.view.saved_key && self.view.draft.provider == Provider::Groq;
+                self.focus(if self.view.remove_key {
+                    Some(UndoKey)
+                } else if self.view.saved_key {
+                    None
+                } else {
+                    Some(Key)
+                });
+            }
+            UndoKey => {
+                if self.view.remove_key && !self.view.has_key {
+                    self.view.remove_key = false;
+                    self.view.saved_key = true;
+                    self.view.groq_confirmed = self.view.draft.provider == Provider::Groq;
+                    self.focus(Some(Clear));
+                }
             }
             Save => match self.save() {
                 Ok(()) if self.view.needs_key => self.request(),
@@ -1401,26 +1447,15 @@ impl App {
             }
             Settings => self.show_settings(),
             Copy => {
-                if !self.view.answer.is_empty() {
-                    if self.styled() {
-                        // Copy plain text without the reader's colors or hanging indents.
-                        let answer = self
-                            .view
-                            .answer
-                            .replace(['\r', '\0'], "")
-                            .replace('\n', "\r\n");
-                        SetWindowTextW(self.plain, wide(&answer).as_ptr());
-                        SendMessageW(self.plain, EM_SETSEL, 0, -1);
-                        SendMessageW(self.plain, WM_COPY, 0, 0);
-                        SetWindowTextW(self.plain, w!(""));
-                    } else {
-                        let (start, end) = selection_range(self.text);
-                        SendMessageW(self.text, EM_SETSEL, self.answer_start, -1);
-                        SendMessageW(self.text, WM_COPY, 0, 0);
-                        SendMessageW(self.text, EM_SETSEL, start, end);
-                    }
-                    self.view.copied = true;
-                    SetTimer(self.panel, 1, 1500, None);
+                if !self.view.answer.is_empty() && !self.view.preview {
+                    let success = feedback::copy_answer(self.panel, &self.view.answer);
+                    self.view.copy_result = Some(success);
+                    SetTimer(
+                        self.panel,
+                        feedback::COPY,
+                        if success { 1500 } else { 2800 },
+                        None,
+                    );
                 }
             }
             Run => {
@@ -1431,6 +1466,7 @@ impl App {
                         self.append(&tail);
                     }
                     self.view.busy = false;
+                    self.stop_activity();
                     self.view.failure = "Stopped. Retry for a new answer.".into();
                     self.layout_answer();
                 } else {
@@ -1467,6 +1503,11 @@ impl App {
         }
         if IsWindowVisible(self.panel) == 0 {
             return false;
+        }
+        self.tips.clear(self.panel);
+        if matches!(vk, VK_TAB | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
+            self.view.hover = None;
+            self.view.keyboard_focus = true;
         }
         let down = |key: u16| GetKeyState(key as i32) < 0;
         if let Some(at) = self.view.language_cursor {
@@ -1526,6 +1567,14 @@ impl App {
                         let items = settings::Length::ALL;
                         let step = if vk == VK_LEFT { items.len() - 1 } else { 1 };
                         self.action(ChooseLength(items[(current as usize + step) % items.len()]));
+                    }
+                    Some(SelectProvider(_)) => {
+                        // Arrow navigation must not discard an unsaved replacement key.
+                        self.focus(Some(SelectProvider(if vk == VK_LEFT {
+                            Provider::OpenRouter
+                        } else {
+                            Provider::Groq
+                        })));
                     }
                     _ => return false,
                 }
@@ -1606,7 +1655,11 @@ impl App {
                 && !self.view.editing
                 && !self.view.composing
                 && GetFocus() != self.query
-                && GetFocus() != self.text =>
+                && !self.view.preview
+                && (GetFocus() != self.text || {
+                    let (start, end) = selection_range(self.text);
+                    start == end as usize
+                }) =>
             {
                 self.action(Button::Copy)
             }
@@ -1639,7 +1692,7 @@ impl App {
                 if self.view.preview { INPUT } else { BG },
             );
             self.draw_scroll(&c);
-        } else {
+        } else if !self.paint_activity(dc, ps.rcPaint) {
             let a = self.view.bounds();
             if let Some(buf) = Buffer::new(dc, a.w, a.h) {
                 let c = Canvas {
@@ -1671,12 +1724,15 @@ impl App {
                 return Some(1);
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                self.menu_down = s.hit(x, y);
-                if self.menu_down.is_none() {
+                s.pressed = s.hit(x, y);
+                s.selected = s.pressed;
+                if s.pressed.is_none() {
                     s.begin(x, y);
+                    redraw(self.overlay);
+                } else {
+                    InvalidateRect(self.overlay, &s.menu().rect(), 0);
                 }
                 SetCapture(self.overlay);
-                redraw(self.overlay);
             }
             WM_MOUSEMOVE => {
                 let menu = s.ready();
@@ -1701,9 +1757,11 @@ impl App {
             }
             WM_LBUTTONUP => {
                 ReleaseCapture();
-                if let Some(id) = self.menu_down.take() {
+                if let Some(id) = s.pressed.take() {
                     if s.hit(x, y) == Some(id) {
                         self.select_action(ACTIONS[id]);
+                    } else {
+                        InvalidateRect(self.overlay, &s.menu().rect(), 0);
                     }
                 } else {
                     s.release(x, y);
@@ -1720,13 +1778,17 @@ impl App {
             self.paint(hwnd);
             return Some(0);
         }
-        if msg == WM_ACTIVATEAPP && wp == 0 && self.view.language_cursor.is_some() {
-            self.dismiss_languages();
+        if msg == WM_ACTIVATEAPP && wp == 0 {
+            self.tips.clear(self.panel);
+            if self.view.language_cursor.is_some() {
+                self.dismiss_languages();
+            }
         }
         if msg == WM_ACTIVATEAPP && wp == 0 && self.screen.is_some() {
             self.end_overlay();
             if self.previous {
                 ShowWindow(self.panel, SW_SHOWNA);
+                self.start_activity();
             }
             return None;
         }
@@ -1743,6 +1805,7 @@ impl App {
                 return None;
             }
             WM_SIZE if wp != SIZE_MINIMIZED as usize => self.sync_size(),
+            WM_SETTINGCHANGE if wp == SPI_GETCLIENTAREAANIMATION as usize => self.start_activity(),
             WM_NCHITTEST => {
                 let mut p = POINT { x, y };
                 if ScreenToClient(hwnd, &mut p) != 0
@@ -1780,11 +1843,15 @@ impl App {
             REPLY => self.replies(),
             SHOW_SETTINGS => self.show_settings(),
             CAPTURE => self.start_capture(),
-            WM_TIMER if wp == 1 => {
-                KillTimer(self.panel, 1);
-                self.view.copied = false;
+            WM_TIMER if wp == feedback::COPY => {
+                KillTimer(self.panel, feedback::COPY);
+                self.view.copy_result = None;
+                if self.view.hover == Some(Button::Copy) {
+                    self.tips.clear(hwnd);
+                }
                 redraw(self.panel);
             }
+            WM_TIMER if wp == feedback::ACTIVITY => self.tick_activity(),
             WM_DPICHANGED => {
                 let target = *(lp as *const RECT);
                 let (work, _) = capture::monitor(
@@ -1821,6 +1888,12 @@ impl App {
             }
             WM_COMMAND => {
                 let child = lp as HWND;
+                if (wp >> 16) as u32 == EN_CHANGE
+                    && [self.template, self.prompt, self.query, self.key].contains(&child)
+                {
+                    // The first edit must erase the entire cue, including its tail.
+                    redraw(child);
+                }
                 match (wp >> 16) as u32 {
                     EN_SETFOCUS => {
                         self.view.focus = Some(if child == self.key {
@@ -1858,6 +1931,8 @@ impl App {
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let hit = self.view.hit(x, y);
+                self.tips.clear(hwnd);
+                self.view.keyboard_focus = false;
                 if self.view.language_cursor.is_some() && hit.is_none() {
                     self.dismiss_languages();
                     return Some(0);
@@ -1865,6 +1940,7 @@ impl App {
                 self.view.recording = false;
                 self.focus(None);
                 if hit.is_some() {
+                    self.view.hover = hit;
                     self.view.pressed = hit;
                     SetCapture(hwnd);
                 }
@@ -1887,6 +1963,7 @@ impl App {
             }
             WM_MOUSEMOVE => {
                 let hit = self.view.hit(x, y);
+                self.tips.hover(hwnd, &self.view, hit, wp, lp);
                 if let Some(Button::LanguageItem(i)) = hit {
                     self.view.language_cursor = Some(i);
                 }
@@ -1902,14 +1979,25 @@ impl App {
                     redraw(hwnd);
                 }
             }
-            WM_SETCURSOR
-                if lp as u16 as u32 == HTCLIENT
-                    && self.view.hover.is_some_and(|b| !b.is_caption()) =>
-            {
-                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            WM_SETCURSOR if lp as u16 as u32 == HTCLIENT && wp == hwnd as usize => {
+                let mut point = mouse();
+                ScreenToClient(hwnd, &mut point);
+                let cursor = match self.view.hit(point.x, point.y) {
+                    Some(
+                        Button::Key
+                        | Button::Prompt
+                        | Button::Query
+                        | Button::Template
+                        | Button::Text,
+                    ) => IDC_IBEAM,
+                    Some(b) if !b.is_caption() => IDC_HAND,
+                    _ => return None,
+                };
+                SetCursor(LoadCursorW(null_mut(), cursor));
                 return Some(1);
             }
             WM_MOUSELEAVE => {
+                self.tips.clear(hwnd);
                 self.view.hover = None;
                 redraw(hwnd);
             }
@@ -2209,10 +2297,22 @@ mod tests {
         }
 
         begin(app, Action::Solve, 96);
+        app.job = Some(ai::fixture());
+        app.replies();
+        render_answer(app, dc, "answer-fit");
+        begin(app, Action::Solve, 96);
+        render_answer(app, dc, "compact-loading");
         app.job = Some(ai::fixture_text(&["x = 5"]));
         app.replies();
         let before = window_bounds(app.panel);
         render_answer(app, dc, "compact");
+        for (ok, name) in [(true, "copied"), (false, "clipboard-error")] {
+            app.view.copy_result = Some(ok);
+            render_answer(app, dc, name);
+            app.message(app.panel, WM_TIMER, feedback::COPY, 0);
+            assert_eq!(app.view.copy_result, None);
+            assert_eq!(window_bounds(app.panel), before);
+        }
         SetWindowTextW(app.query, w!("Why?"));
         app.action(Button::Send);
         assert_eq!(app.conversation.question, "Why?");
@@ -2416,6 +2516,8 @@ mod tests {
         use crate::settings::Length;
         app.view = Panel::new(Settings::default());
         app.action(Button::Answers);
+        render_answer(app, dc, "empty-template");
+        assert!(field_text(app.template).is_empty());
         app.action(Button::ChooseLength(Length::Detailed));
         app.action(Button::Language);
         assert_eq!(
@@ -2450,6 +2552,8 @@ mod tests {
         app.view.editing = false;
         app.view.action = Some(Action::Custom);
         app.view.composing = true;
+        app.focus(Some(Button::Prompt));
+        render_answer(app, dc, "empty-prompt");
         app.action(Button::SendPrompt);
         assert!(!app.view.error.is_empty() && app.job.is_none());
         SetWindowTextW(app.prompt, example);
@@ -2524,6 +2628,29 @@ mod tests {
             485,
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
+        let settings = app.view.rect(Button::Settings);
+        let point = ((settings.y + 8) << 16) | (settings.x + 8);
+        for _ in 0..2 {
+            app.message(app.panel, WM_MOUSEMOVE, 0, point as _);
+            assert_eq!(app.tips.count(), 1);
+        }
+        app.message(app.panel, WM_MOUSELEAVE, 0, 0);
+        assert_eq!(app.tips.count(), 0);
+        assert!(app.keyboard(VK_TAB));
+        assert!(app.view.keyboard_focus);
+        app.message(app.panel, WM_LBUTTONDOWN, 0, 0);
+        app.message(app.panel, WM_LBUTTONUP, 0, 0);
+        assert!(!app.view.keyboard_focus);
+        app.view.busy = true;
+        let angle = app.view.activity_angle;
+        app.tick_activity();
+        assert_ne!(app.view.activity_angle, angle);
+        let mark = app.view.action_mark();
+        let canvas = Buffer::new(dc, PANEL.w, PANEL.h).unwrap();
+        assert!(app.paint_activity(canvas.dc, mark.rect()));
+        assert!(!app.paint_activity(canvas.dc, PANEL.rect()));
+        app.view.busy = false;
+        assert!(!app.paint_activity(canvas.dc, mark.rect()));
         check_output_caret(app);
         app.focus(None);
         app.view.action = Some(Action::Read);
@@ -2842,6 +2969,18 @@ mod tests {
             assert_eq!(GetPixel(overlay.dc, 164, 130), tinted);
             assert_eq!(screen.crop().unwrap().rgb, original.rgb);
             snapshot(&overlay, "toolbar");
+            for dpi in [96, 120, 144, 192] {
+                let size = r(0, 0, 920, 94).scale(dpi);
+                let strip = Buffer::new(dc, size.w, size.h).unwrap();
+                let c = Canvas { dc: strip.dc, dpi };
+                c.fill(size, 0xfafafa);
+                screen.work = size;
+                screen.area = Some(r(310, 0, 300, 6).scale(dpi));
+                screen.selected = None;
+                screen.dpi = dpi;
+                screen.toolbar(&c);
+                snapshot(&strip, &format!("strip-{dpi}"));
+            }
             app.view.focus = Some(Button::Key);
             for dpi in [96, 120, 144, 192] {
                 app.view.dpi = dpi;
@@ -2946,6 +3085,22 @@ mod tests {
             app.action(Button::Key);
             assert_ne!(GetWindowLongW(app.key, GWL_STYLE) as u32 & WS_VISIBLE, 0);
             assert_ne!(GetWindowLongW(app.key, GWL_STYLE) & ES_PASSWORD, 0);
+            app.action(Button::Clear);
+            assert!(app.view.remove_key);
+            let undo = app.view.rect(Button::UndoKey);
+            assert_eq!(app.view.hit(undo.x + 1, undo.y + 1), Some(Button::UndoKey));
+            app.view.draw(&Canvas {
+                dc: buf.dc,
+                dpi: 96,
+            });
+            snapshot(&buf, "undo-key");
+            app.action(Button::UndoKey);
+            assert!(app.view.saved_key && !app.pending_settings());
+            assert!(field_text(app.key).is_empty());
+            SetWindowTextW(app.key, w!("new-key"));
+            app.key_changed();
+            app.action(Button::Clear);
+            assert!(!app.pending_settings() && app.view.saved_key);
             app.action(Button::Clear);
             assert!(app.view.remove_key);
             SetWindowTextW(app.key, w!("  gsk_synthetic_example  "));

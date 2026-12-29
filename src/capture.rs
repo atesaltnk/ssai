@@ -15,8 +15,8 @@ pub struct Crop {
     pub rgb: Vec<u8>,
 }
 
-const ITEM_WIDTH: i32 = 110;
-const ITEM_HEIGHT: i32 = 42;
+const ITEM_WIDTH: i32 = 144;
+const ITEM_HEIGHT: i32 = 44;
 const MENU_PAD: i32 = 6;
 const SELECTION_ALPHA: u8 = 48;
 
@@ -74,6 +74,7 @@ pub struct Screen {
     start: Option<(i32, i32)>,
     pub area: Option<R>,
     pub selected: Option<usize>,
+    pub pressed: Option<usize>,
 }
 
 impl Screen {
@@ -104,6 +105,7 @@ impl Screen {
             start: None,
             area: None,
             selected: None,
+            pressed: None,
         }
     }
     pub unsafe fn grab() -> Option<Self> {
@@ -147,6 +149,7 @@ impl Screen {
                 start: None,
                 area: None,
                 selected: None,
+                pressed: None,
             })
         })();
         ReleaseDC(null_mut(), dc);
@@ -164,6 +167,7 @@ impl Screen {
         self.area = None;
         self.start = Some((x, y));
         self.selected = None;
+        self.pressed = None;
         let (work, dpi) = monitor(x + self.bounds.x, y + self.bounds.y);
         self.work = work.shift(-self.bounds.x, -self.bounds.y);
         self.dpi = dpi;
@@ -199,10 +203,36 @@ impl Screen {
         }
     }
     fn columns(&self) -> i32 {
-        [6, 3, 2, 1]
-            .into_iter()
-            .find(|n| px(ITEM_WIDTH * n + 4 * MENU_PAD, self.dpi) <= self.work.w)
-            .unwrap_or(1)
+        // A tall selection can leave enough space beside it for two rows,
+        // even on a monitor wide enough for the full strip.
+        let area = self.area.unwrap_or_default();
+        let work = self.work.inset(px(MENU_PAD, self.dpi));
+        let mut fallback = None;
+        for n in [6, 3, 2, 1] {
+            let size = self.menu_size(n);
+            if size.w > work.w || size.h > work.h {
+                continue;
+            }
+            fallback.get_or_insert(n);
+            let gap = px(12, self.dpi);
+            if area.y - work.y >= size.h + gap
+                || work.bottom() - area.bottom() >= size.h + gap
+                || area.x - work.x >= size.w + gap
+                || work.right() - area.right() >= size.w + gap
+            {
+                return n;
+            }
+        }
+        fallback.unwrap_or(1)
+    }
+    fn menu_size(&self, columns: i32) -> R {
+        r(
+            0,
+            0,
+            ITEM_WIDTH * columns + 2 * MENU_PAD,
+            ITEM_HEIGHT * (ACTIONS.len() as i32 / columns) + 2 * MENU_PAD,
+        )
+        .scale(self.dpi)
     }
     pub fn step(&mut self, back: bool, vertical: bool) {
         let count = ACTIONS.len();
@@ -218,23 +248,21 @@ impl Screen {
             Some(i) => (i + stride) % count,
         });
     }
-    pub fn menu(&self) -> R {
+    fn menu_for(&self, columns: i32) -> R {
         let d = self.dpi;
-        let cols = self.columns();
+        let size = self.menu_size(columns);
         beside(
             self.area.unwrap_or_default(),
-            self.work.inset(px(6, d)),
-            px(ITEM_WIDTH * cols + 2 * MENU_PAD, d),
-            px(
-                ITEM_HEIGHT * (ACTIONS.len() as i32 / cols) + 2 * MENU_PAD,
-                d,
-            ),
+            self.work.inset(px(MENU_PAD, d)),
+            size.w,
+            size.h,
             px(12, d),
         )
     }
-    fn item(&self, id: usize) -> R {
-        let bar = self.menu();
-        let cols = self.columns();
+    pub fn menu(&self) -> R {
+        self.menu_for(self.columns())
+    }
+    fn item(&self, bar: R, cols: i32, id: usize) -> R {
         r(
             MENU_PAD + id as i32 % cols * ITEM_WIDTH,
             MENU_PAD + id as i32 / cols * ITEM_HEIGHT,
@@ -248,7 +276,9 @@ impl Screen {
         if !self.ready() {
             return None;
         }
-        (0..ACTIONS.len()).find(|&i| self.item(i).has(x, y))
+        let cols = self.columns();
+        let bar = self.menu_for(cols);
+        (0..ACTIONS.len()).find(|&i| self.item(bar, cols, i).has(x, y))
     }
 
     pub unsafe fn crop(&self) -> Option<Crop> {
@@ -300,33 +330,58 @@ impl Screen {
             let rel = |x, y, w, h| r(x, y, w, h).scale(d).shift(bar.x, bar.y);
             c.brand(rel(12, 10, 30, 30), Brand::Symbol);
             c.text(
-                rel(48, 0, 170, 50),
+                rel(50, 0, 170, 50),
                 "Drag to select an area",
                 15,
-                true,
+                false,
                 INK,
                 DT_LEFT,
             );
-            let esc = rel(218, 12, 40, 26);
-            c.round(esc, 7, RAISED, Some(OUTLINE));
-            c.text(esc, "Esc", 12, true, INK, DT_CENTER);
-            c.text(rel(266, 0, 54, 50), "Cancel", 13, false, SUB, DT_LEFT);
+            c.fill(rel(212, 16, 1, 18), OUTLINE);
+            c.keycap(rel(226, 13, 36, 24), "Esc", false);
+            c.note(rel(270, 0, 54, 50), "Cancel", 13, SUB, DT_LEFT);
         }
         RestoreDC(c.dc, -1);
         BitBlt(dest, x, y, w, h, c.dc, x, y, SRCCOPY);
     }
 
-    fn toolbar(&self, c: &Canvas) {
-        let bar = self.menu();
+    pub(crate) fn toolbar(&self, c: &Canvas) {
+        let cols = self.columns();
+        let bar = self.menu_for(cols);
         c.shadow(bar, 15);
-        c.round(bar, 15, BG, Some(OUTLINE));
+        c.surface(bar, 15, GROUP, BG, OUTLINE);
         for (id, action) in ACTIONS.iter().enumerate() {
-            let item = self.item(id);
+            let item = self.item(bar, cols, id);
             let active = Some(id) == self.selected;
+            let down = active && self.pressed == Some(id);
             if active {
-                c.round(item, 10, PRIMARY, None);
+                c.button_face(item, 10, true, false, down);
+            } else if !id.is_multiple_of(cols as usize) && self.selected != Some(id - 1) {
+                c.fill(r(item.x, item.y + c.p(12), 1, c.p(20)), LINE);
             }
-            c.action(item, icon(*action), action.label(), INK);
+            let row = item.shift(0, i32::from(down));
+            let glyph = row.centered(c.p(20), c.p(20));
+            c.icon(
+                R {
+                    x: row.x + c.p(10),
+                    ..glyph
+                },
+                icon(*action),
+                if active { INK } else { BLUE },
+            );
+            let key = r(row.right() - c.p(30), glyph.y, c.p(20), glyph.h);
+            let label = r(row.x + c.p(38), row.y, row.w - c.p(72), row.h);
+            c.text(
+                label,
+                action.label(),
+                14,
+                false,
+                if active { INK } else { PROSE },
+                DT_LEFT,
+            );
+            c.keycap(key, &(id + 1).to_string(), active);
+            #[cfg(test)]
+            assert!(c.label_width(action.label(), 14) <= label.w);
         }
     }
 }
@@ -393,6 +448,27 @@ mod tests {
         );
     }
     #[test]
+    fn toolbar_wraps_into_the_space_beside_a_tall_capture() {
+        let mut screen = unsafe {
+            let dc = GetDC(null_mut());
+            let sample = Screen::fixture(dc);
+            ReleaseDC(null_mut(), dc);
+            sample
+        };
+        for dpi in [96, 120, 144, 192] {
+            screen.dpi = dpi;
+            screen.work = r(0, 0, 1200, 850).scale(dpi);
+            for (width, columns) in [(490, 3), (810, 2), (950, 1)] {
+                let area = r(20, 10, width, 830).scale(dpi);
+                screen.area = Some(area);
+                let menu = screen.menu();
+                assert_eq!(screen.columns(), columns);
+                assert_eq!(menu.x, area.right() + px(12, dpi));
+                assert_eq!(menu.inside(screen.work), menu);
+            }
+        }
+    }
+    #[test]
     fn six_actions_wrap_and_remain_reachable() {
         let mut screen = unsafe {
             let dc = GetDC(null_mut());
@@ -403,7 +479,7 @@ mod tests {
         screen.area = Some(r(10, 10, 120, 30));
         for dpi in [96, 120, 144, 192] {
             screen.dpi = dpi;
-            for (width, columns) in [(900, 6), (620, 3), (280, 2), (200, 1)] {
+            for (width, columns) in [(900, 6), (620, 3), (320, 2), (200, 1)] {
                 screen.work = r(0, 0, width, 540).scale(dpi);
                 let bar = screen.menu();
                 assert_eq!(bar.inside(screen.work), bar);
@@ -412,7 +488,7 @@ mod tests {
                 screen.step(true, false);
                 assert_eq!(screen.selected, Some(5));
                 for id in 0..ACTIONS.len() {
-                    let a = screen.item(id);
+                    let a = screen.item(bar, columns, id);
                     assert_eq!(a.inside(bar), a);
                     assert_eq!(screen.hit(a.x + a.w / 2, a.y + a.h / 2), Some(id));
                     screen.step(false, false);

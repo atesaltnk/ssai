@@ -4,7 +4,7 @@
 
 **Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose a task. Ask follow-up questions, translate the selection or give SSAI your own instructions. **Read text** works offline, even when the text in a window or image cannot be selected.
 
-SSAI is a native Windows tray app written in Rust. The **948.5 KiB** portable x64 build of v0.8.5 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+SSAI is a native Windows tray app written in Rust. The **963.5 KiB** portable x64 build of v0.9.0 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
 
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
@@ -17,7 +17,7 @@ SSAI is a native Windows tray app written in Rust. The **948.5 KiB** portable x6
 1. **Open `ssai.exe`** on 64-bit Windows 10 (version 1703 or later) or Windows 11. The app opens Settings on first use. No installer is required. The release is unsigned; compare its SHA-256 with the [checksum for your release](https://github.com/atesaltnk/ssai/releases) before running it.
 2. **Choose how to work.** For offline OCR, leave the key field empty and choose **Save & capture**. For AI, get an [OpenRouter key](https://openrouter.ai/settings/keys) or a [Groq key](https://console.groq.com/keys), paste it into Settings and check the selected provider. Groq requires confirmation that your organization is on the [Free plan](https://console.groq.com/settings/billing/plans).
 3. **Set your shortcut and answer language.** Click the shortcut and press a new combination or a function key such as <kbd>F8</kbd>. The default language follows the selection. Choose **Save & close** to leave SSAI in the notification area.
-4. **Capture an area.** Press the shortcut and drag with the left mouse button. Release to show the [six actions in the toolbar](docs/selection.png). Click an action or press its number. Drag again to change the crop. Right-click or press <kbd>Esc</kbd> to cancel.
+4. **Capture an area.** Press the shortcut and drag with the left mouse button. Release to show the [six actions in the toolbar](docs/selection.png). Click an action, press the number beside it, or use the arrow keys and <kbd>Enter</kbd>. The toolbar can wrap beside a tall selection. Drag again to change the crop. Right-click or press <kbd>Esc</kbd> to cancel.
 
 | Key | Action | What you get | Processing |
 | :---: | --- | --- | --- |
@@ -43,7 +43,9 @@ SSAI is a native Windows tray app written in Rust. The **948.5 KiB** portable x6
 
 **Window placement.** SSAI checks all four sides of the selection and opens the window flush with an available edge. A wide capture can leave room above or below. The window stays [compact for a short answer](docs/compact.png) and grows as the first response arrives. When it runs out of space, scroll inside the window. If the smallest window cannot fit outside the selection, SSAI uses the corner that covers the least of it.
 
-**Reading an answer.** Solve highlights the result and separates [each numbered step](docs/steps.png). Wrapped lines and calculations line up under the step text. SSAI asks the model to mark at most one key term, value or conclusion per paragraph or step. Marked phrases appear in **bold** in both Text and Math views. **Copy answer** copies the latest response as plain text without the emphasis markers.
+**Reading an answer.** A progress indicator replaces the task icon while SSAI works. The footer identifies the AI provider or shows **On device** for Windows OCR. For standalone equations, the Text/Math switch occupies that space. Solve highlights the result and separates [each numbered step](docs/steps.png). Wrapped lines and calculations line up under the step text. SSAI asks the model to mark at most one key term, value or conclusion per paragraph or step. Marked phrases appear in **bold** in both Text and Math views.
+
+**Copying.** Select a passage and press <kbd>Ctrl</kbd> + <kbd>C</kbd>, or use **Copy answer** to copy the latest response as plain text without the emphasis markers. The button confirms **Copied** once Windows accepts the text. If the clipboard is busy, click the button again.
 
 **Follow-ups.** Type a [question below an AI answer](docs/question.png) and press <kbd>Enter</kbd> or click the up arrow. [Follow-ups keep the current window size and position](docs/compact-follow-up.png). Scroll up to read earlier messages. Drag the title bar or resize from any edge to take control of the window for this selection. **Stop** ends local streaming. **Retry** (<kbd>Ctrl</kbd> + <kbd>R</kbd>) repeats the current request. A new selection or closing the window clears the conversation.
 
@@ -88,7 +90,7 @@ These numbers describe one machine, a short prompt and one network session. Four
 | Follow-up | Each request resends the original crop or the reviewed text, the task, the first response, up to five recent exchanges and the new question to the same provider. Text-only conversations stay text-only. Switching providers requires a new request and does not transfer conversation history. |
 | Storage | Windows Credential Manager holds separate `SSAI/OpenRouter` and `SSAI/Groq` entries. `%LOCALAPPDATA%\SSAI\settings.json` contains preferences and the optional saved prompt as plain text. Keep secrets out of that prompt. SSAI keeps the current selection and conversation in memory only. Windows manages the clipboard. |
 
-Avoid capturing secrets or private conversations. Stopping a stream cannot recall an upload. Review [OpenRouter's data policy](https://openrouter.ai/docs/guides/privacy/data-collection) or [Groq's data controls](https://console.groq.com/docs/your-data) before using cloud actions. To delete a key, select its provider, click **×** inside the key field and save.
+Avoid capturing secrets or private conversations. Stopping a stream cannot recall an upload. Review [OpenRouter's data policy](https://openrouter.ai/docs/guides/privacy/data-collection) or [Groq's data controls](https://console.groq.com/docs/your-data) before using cloud actions. To delete a saved key, select its provider, click **×** beside the saved-key indicator and save. **Undo** cancels removal before you save. Clearing a typed replacement leaves the saved key in place.
 
 ### Free plans and limits
 
