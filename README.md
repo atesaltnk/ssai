@@ -4,7 +4,7 @@
 
 **Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose a task. Ask follow-up questions, translate the selection or give SSAI your own instructions. **Read text** works offline, even when the text in a window or image cannot be selected.
 
-SSAI is a native Windows tray app written in Rust. The **963.5 KiB** portable x64 build of v0.9.0 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+SSAI is a native Windows tray app written in Rust. The **970 KiB** portable x64 build of v0.9.1 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
 
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
@@ -17,7 +17,7 @@ SSAI is a native Windows tray app written in Rust. The **963.5 KiB** portable x6
 1. **Open `ssai.exe`** on 64-bit Windows 10 (version 1703 or later) or Windows 11. The app opens Settings on first use. No installer is required. The release is unsigned; compare its SHA-256 with the [checksum for your release](https://github.com/atesaltnk/ssai/releases) before running it.
 2. **Choose how to work.** For offline OCR, leave the key field empty and choose **Save & capture**. For AI, get an [OpenRouter key](https://openrouter.ai/settings/keys) or a [Groq key](https://console.groq.com/keys), paste it into Settings and check the selected provider. Groq requires confirmation that your organization is on the [Free plan](https://console.groq.com/settings/billing/plans).
 3. **Set your shortcut and answer language.** Click the shortcut and press a new combination or a function key such as <kbd>F8</kbd>. The default language follows the selection. Choose **Save & close** to leave SSAI in the notification area.
-4. **Capture an area.** Press the shortcut and drag with the left mouse button. Release to show the [six actions in the toolbar](docs/selection.png). Click an action, press the number beside it, or use the arrow keys and <kbd>Enter</kbd>. The toolbar can wrap beside a tall selection. Drag again to change the crop. Right-click or press <kbd>Esc</kbd> to cancel.
+4. **Capture an area.** Press the shortcut and drag with the left mouse button. Release to show the [six actions in the toolbar](docs/selection.png). Click an action, use the keyboard shortcuts listed below, or use the arrow keys and <kbd>Enter</kbd>. The toolbar can wrap beside a tall selection. Drag again to change the crop. Right-click or press <kbd>Esc</kbd> to cancel.
 
 | Key | Action | What you get | Processing |
 | :---: | --- | --- | --- |

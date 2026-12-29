@@ -1,5 +1,6 @@
 //! Native painting shared by the panel and the capture toolbar. Rectangles are
 //! physical pixels after layout so hit testing and captured pixels agree.
+mod controls;
 use std::{cell::RefCell, io::Cursor, ptr::null_mut};
 use windows_sys::{
     core::w,
@@ -227,7 +228,7 @@ pub enum Brand {
     Logo,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Close,
     Settings,
@@ -337,28 +338,6 @@ impl Canvas {
         };
         self.draw_text(rect, text, Font::new(size, bold, self.dpi), color, align);
     }
-    // Place the symbol and its measured label as a single group. Round only
-    // after scaling so all buttons share the same center at fractional DPI.
-    pub fn action(&self, bounds: R, icon: Icon, label: &str, color: u32) {
-        let compact = bounds.h <= self.p(34);
-        let size = self.p(if compact { 17 } else { 18 });
-        let gap = self.p(if compact { 6 } else { 8 });
-        let font = 14;
-        let width = self.label_width(label, font);
-        let group = bounds.centered(size + gap + width, bounds.h);
-        let symbol = r(group.x, group.y, size, group.h);
-        self.icon(symbol.centered(size, size), icon, color);
-        let text = r(symbol.right() + gap, group.y, width + 1, group.h);
-        self.text(text, label, font, false, color, DT_LEFT);
-        #[cfg(test)]
-        {
-            assert!(
-                group.x >= bounds.x + self.p(4),
-                "Insufficient space for {label}"
-            );
-            assert!((group.x - bounds.x - (bounds.right() - group.right())).abs() <= 1);
-        }
-    }
     pub fn draw_text(&self, rect: R, text: &str, font: Font, color: u32, align: u32) {
         unsafe {
             let old = SelectObject(self.dc, font.0);
@@ -393,7 +372,7 @@ impl Canvas {
             (0x292f3a, 0x20252e, OUTLINE, PROSE)
         };
         self.surface(rect, 5, top, bottom, edge);
-        self.text(rect, label, 12, false, ink, DT_CENTER);
+        self.button_label(rect, label, 12, ink);
     }
     pub fn button_face(&self, a: R, radius: i32, primary: bool, hot: bool, down: bool) {
         if down {
@@ -743,7 +722,7 @@ impl Canvas {
                     line(&[(19, 5), (8, 5)]);
                 }
                 Send => {
-                    line(&[(5, 11), (12, 4), (19, 11)]);
+                    line(&[(4, 12), (12, 4), (20, 12)]);
                     line(&[(12, 4), (12, 20)]);
                 }
                 Pencil => {

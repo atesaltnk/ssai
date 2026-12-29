@@ -22,7 +22,7 @@ The Settings title bar pairs a 34-pixel tile with the custom white SSAI letterin
 - Resize answers from all edges and corners down to 340 pixels wide. Reserve 236 pixels of height for AI answers, 182 for offline OCR and 290 for editors and errors. Keep the answer on the window background, with a single divider below the title. Show the destination during a text preview and after a provider switch. Errors retain partial text. The 88 × 34 Retry and 128 × 34 Copy answer buttons align at the lower right with an 8-pixel gap. Cap the answer text width at 680 logical pixels. Keep the painted controls, keyboard focus and native edit fields aligned using the same positions.
 - Show a rounded scroll thumb only when text overflows the answer or OCR editor. Keep the track invisible. The 4-pixel thumb widens to 6 pixels on hover and turns light blue during dragging. An 18-pixel hit area stays fixed so text never shifts while streaming.
 - Place a 42-pixel follow-up field above the answer buttons. Keep the send arrow disabled while streaming or when the field is empty. A question and its answer stay together in the scrolling transcript. Copy answer targets the most recent response. Keep follow-ups out of local OCR and editable previews.
-- Selection toolbar: six 144 × 44 actions, 12 logical pixels from the selected area. Show a numbered keycap on each action. Try six, three, two and one column in order, favoring a layout that leaves the selected pixels visible. Preserve action order and number shortcuts. Blend `#63BAFF` at 48/255 opacity over the selection in the display buffer only. Keep the surrounding screen at full brightness. Always source OCR and uploads from the original desktop buffer.
+- Selection toolbar: six 116 × 44 actions, 12 logical pixels from the selected area. Center each icon and label together. Keep the number shortcuts available without displaying them. Try six, three, two and one column in order, favoring a layout that leaves the selected pixels visible. Blend `#63BAFF` at 48/255 opacity over the selection in the display buffer only. Keep the surrounding screen at full brightness. Always source OCR and uploads from the original desktop buffer.
 - Show recognized text separately from AI answers. During provider failures, the Windows OCR preview is editable; sending its contents requires an explicit click.
 
 ## Color and type
@@ -30,6 +30,14 @@ The Settings title bar pairs a 34-pixel tile with the custom white SSAI letterin
 The palette in `src/paint.rs` uses near-black `#0E1015`, grouped rows `#181B22`, inset `#101319`, raised `#242932`, white `#FFFFFF` and secondary text `#B3BDCB`. Use a subtle vertical change in tone on buttons and keycaps. Primary actions use white on blue `#2263DB`. Use light blue `#8ABBFF` for links and focus, green `#7CE2B2` for confirmations and amber `#FFC486` with an icon and recovery instructions for warnings.
 
 Use Segoe UI Semibold for control labels and titles, Regular for guidance and editable text. Set secondary text and controls at 13–14 logical pixels, setting labels at 15 and window titles at 18. Use native DPI conversion for fonts, button bounds, hit testing and icons. Source pixels stay in physical coordinates.
+
+## Button alignment
+
+Use the visible strokes of the icon and label for alignment. `src/paint/controls.rs` measures each once at the current display scale. Center the pair horizontally with identical outside margins. Put a spare pixel in the gap between them. Center each part vertically and center a standalone symbol on both axes inside its painted button. The follow-up arrow uses the blue square inside its larger click target. Keep content stationary through hover and press.
+
+`cargo test --locked native_centering` renders the panel and toolbar at 100%, 125%, 150%, 175% and 200% Windows scaling. It compares the margins of the rendered pixels and checks for movement across interaction states. Where a standalone symbol or a line of text cannot be split evenly on the pixel grid, opposite margins may differ by one physical pixel. The release script runs this test before building.
+
+## Answer typography
 
 Use 17-pixel Segoe UI Regular for answer text. In [formatted answers](docs/steps.png), use `#E0E5ED` for prose with at least 27 pixels between baselines. Use 21-pixel bold white for short Solve results. Keep a 13-pixel gap between steps. Set numbers in light blue, emphasize short labels before a colon and align wrapped lines with the text after the marker. Use the same blue for follow-up questions.
 

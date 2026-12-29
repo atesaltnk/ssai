@@ -3,7 +3,7 @@ use crate::{
     paint::*,
     settings::{Length, Provider, Settings as Preferences, LANGUAGES},
 };
-use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, DT_LEFT, DT_RIGHT, DT_WORDBREAK};
+use windows_sys::Win32::Graphics::Gdi::{DT_LEFT, DT_RIGHT, DT_WORDBREAK};
 
 pub const PANEL: R = r(0, 0, 520, 485);
 pub const MIN_ANSWER: R = r(0, 0, 340, 290);
@@ -505,6 +505,8 @@ impl Panel {
                     c.frame(self.rect(b).inset(c.p(3)), BLUE);
                 } else if b == FreePlan {
                     c.frame(self.plan_box().inset(-c.p(3)), BLUE);
+                } else if b == Send {
+                    c.ring(self.send_face().inset(-c.p(2)), 10, BLUE);
                 } else {
                     c.ring(self.rect(b).inset(-c.p(2)), 10, BLUE);
                 }
@@ -522,11 +524,10 @@ impl Panel {
     pub fn draw_mark(&self, c: &Canvas, a: R) {
         let action = self.action.unwrap_or(Action::Explain);
         c.surface(a, 9, 0x1b304f, 0x152640, 0x2a456a);
-        let icon = a.centered(c.p(21), c.p(21));
         if self.busy {
-            c.activity(icon, self.activity_angle);
+            c.activity(a.centered(c.p(20), c.p(20)), self.activity_angle);
         } else {
-            c.icon(icon, crate::capture::icon(action), BLUE);
+            c.button_icon(a, crate::capture::icon(action), c.p(21), BLUE);
         }
     }
 
@@ -542,14 +543,7 @@ impl Panel {
                 if self.hover == Some(b) {
                     c.round(a, 8, GROUP, None);
                 }
-                c.text(
-                    a,
-                    label,
-                    14,
-                    false,
-                    if active { INK } else { SUB },
-                    DT_CENTER,
-                );
+                c.button_label(a, label, 14, if active { INK } else { SUB });
                 if active {
                     let w = c.label_width(label, 14);
                     c.round(
@@ -627,7 +621,7 @@ impl Panel {
                     outline(back.shift(-offset, offset));
                 }
                 Maximize => outline(a.centered(c.p(10), c.p(10))),
-                Close => c.icon(a.centered(c.p(16), c.p(16)), Icon::Close, ink),
+                Close => c.button_icon(a, Icon::Close, c.p(16), ink),
                 _ => unreachable!(),
             }
         }
@@ -662,14 +656,7 @@ impl Panel {
                 c.round(area, 7, RAISED, None);
             }
         }
-        c.text(
-            a,
-            label,
-            14,
-            false,
-            if selected { 0xbedbff } else { SUB },
-            DT_CENTER,
-        );
+        c.button_label(a, label, 14, if selected { 0xbedbff } else { SUB });
     }
 
     pub fn language_index(&self) -> usize {
@@ -768,10 +755,10 @@ impl Panel {
             INK,
             DT_LEFT,
         );
-        c.icon(
-            r(language.right() - c.p(40), language.y, c.p(40), language.h)
-                .centered(c.p(16), c.p(16)),
+        c.button_icon(
+            r(language.right() - c.p(40), language.y, c.p(40), language.h),
             Icon::Chevron,
+            c.p(16),
             SUB,
         );
     }
@@ -820,19 +807,7 @@ impl Panel {
         if self.hover == Some(GetKey) || self.pressed == Some(GetKey) {
             c.round(link, 9, ACTIVE, None);
         }
-        c.text(
-            r(link.x, link.y, link.w - c.p(24), link.h),
-            "Get a free key",
-            14,
-            false,
-            BLUE,
-            DT_RIGHT,
-        );
-        c.icon(
-            r(link.right() - c.p(20), link.y, c.p(20), link.h).centered(c.p(16), c.p(16)),
-            Icon::Arrow,
-            BLUE,
-        );
+        c.action_group(link, (Icon::Arrow, c.p(16), BLUE), "Get a free key", BLUE);
         let field = self.place(KEY_BOX);
         self.field(c, field, Key);
         if !self.has_key && self.focus != Some(Key) {
@@ -866,7 +841,7 @@ impl Panel {
             if self.hover == Some(UndoKey) {
                 c.round(target, 7, ACTIVE, None);
             }
-            c.text(target, "Undo", 13, false, BLUE, DT_CENTER);
+            c.button_label(target, "Undo", 13, BLUE);
         }
         self.guidance(c);
         self.save_button(c);
@@ -956,7 +931,7 @@ impl Panel {
             let check = self.plan_box();
             if on {
                 c.fill(check, primary_color(hot, down));
-                c.icon(check.centered(c.p(14), c.p(14)), Icon::Check, INK);
+                c.button_icon(check, Icon::Check, c.p(14), INK);
             } else {
                 let fill = if down {
                     ACTIVE
@@ -998,11 +973,7 @@ impl Panel {
                 c.round(a, 7, ACTIVE, None);
             }
             if i == self.language_index() {
-                c.icon(
-                    r(a.x, a.y, c.p(32), a.h).centered(c.p(16), c.p(16)),
-                    Icon::Check,
-                    BLUE,
-                );
+                c.button_icon(r(a.x, a.y, c.p(32), a.h), Icon::Check, c.p(16), BLUE);
             }
             c.text(
                 r(a.x + c.p(32), a.y, a.w - c.p(42), a.h),
@@ -1106,7 +1077,7 @@ impl Panel {
                 );
             }
             let enabled = self.has_query && !self.busy;
-            let face = send.centered(c.p(32), c.p(32));
+            let face = self.send_face();
             if enabled {
                 c.button_face(
                     face,
@@ -1118,9 +1089,12 @@ impl Panel {
             } else {
                 c.round(face, 8, RAISED, None);
             }
-            c.icon(
-                send.centered(c.p(20), c.p(20)),
+            // Equal physical insets keep the arrow shaft on the square's
+            // axis even when fractional scaling gives it an odd width.
+            c.button_icon(
+                face,
                 Icon::Send,
+                face.w - 2 * c.p(6),
                 if enabled { INK } else { MUTED },
             );
         }
@@ -1136,14 +1110,7 @@ impl Panel {
                 },
                 Some(LINE),
             );
-            c.text(
-                a,
-                if self.pretty { "Text" } else { "Math" },
-                14,
-                false,
-                BLUE,
-                DT_CENTER,
-            );
+            c.button_label(a, if self.pretty { "Text" } else { "Math" }, 14, BLUE);
         } else if !self.preview {
             let run = self.rect(Run);
             let (icon, source) = if action == Action::Read {
@@ -1207,6 +1174,15 @@ impl Panel {
         }
     }
 
+    fn send_face(&self) -> R {
+        // The hit area extends into the input. Keep equal padding along the
+        // three outside edges, including when scaling rounds the row height.
+        let target = self.rect(Send);
+        let inset = px(5, self.dpi);
+        let side = target.h - 2 * inset;
+        r(target.right() - inset - side, target.y + inset, side, side)
+    }
+
     fn button(&self, c: &Canvas, b: Button, icon: Icon, label: &str) {
         let a = self.rect(b);
         let hot = self.hover == Some(b);
@@ -1234,10 +1210,8 @@ impl Panel {
                 PROSE
             }
         };
-        let a = a.shift(0, i32::from(pressed));
         if label.is_empty() {
-            let size = c.p(if b == Clear { 16 } else { 20 });
-            c.icon(a.centered(size, size), icon, ink);
+            c.button_icon(a, icon, c.p(if b == Clear { 16 } else { 20 }), ink);
         } else {
             c.action(a, icon, label, ink);
         }
@@ -1262,6 +1236,8 @@ fn language_label(i: usize) -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod centering;
 #[cfg(test)]
 mod tests {
     use super::*;

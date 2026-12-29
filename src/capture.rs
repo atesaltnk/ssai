@@ -15,7 +15,7 @@ pub struct Crop {
     pub rgb: Vec<u8>,
 }
 
-const ITEM_WIDTH: i32 = 144;
+const ITEM_WIDTH: i32 = 116;
 const ITEM_HEIGHT: i32 = 44;
 const MENU_PAD: i32 = 6;
 const SELECTION_ALPHA: u8 = 48;
@@ -359,29 +359,12 @@ impl Screen {
             } else if !id.is_multiple_of(cols as usize) && self.selected != Some(id - 1) {
                 c.fill(r(item.x, item.y + c.p(12), 1, c.p(20)), LINE);
             }
-            let row = item.shift(0, i32::from(down));
-            let glyph = row.centered(c.p(20), c.p(20));
-            c.icon(
-                R {
-                    x: row.x + c.p(10),
-                    ..glyph
-                },
-                icon(*action),
-                if active { INK } else { BLUE },
-            );
-            let key = r(row.right() - c.p(30), glyph.y, c.p(20), glyph.h);
-            let label = r(row.x + c.p(38), row.y, row.w - c.p(72), row.h);
-            c.text(
-                label,
+            c.action_group(
+                item,
+                (icon(*action), c.p(20), if active { INK } else { BLUE }),
                 action.label(),
-                14,
-                false,
                 if active { INK } else { PROSE },
-                DT_LEFT,
             );
-            c.keycap(key, &(id + 1).to_string(), active);
-            #[cfg(test)]
-            assert!(c.label_width(action.label(), 14) <= label.w);
         }
     }
 }
