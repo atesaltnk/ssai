@@ -331,6 +331,7 @@ fn expression(c: &Canvas, mut s: &str, size: i32, depth: usize) -> Option<Block>
 pub struct Page {
     pub formulas: Vec<Formula>,
     pub offset: i32,
+    pub overflow: bool,
     dpi: u32,
     body: Block,
 }
@@ -343,11 +344,12 @@ impl Page {
     pub fn prepare(
         &mut self,
         c: &Canvas,
-        width: i32,
+        viewport: R,
         history: impl FnOnce() -> String,
         text: &str,
         reader: HWND,
     ) {
+        let width = viewport.w;
         if self.dpi == c.dpi && self.body.w == width {
             return;
         }
@@ -357,18 +359,23 @@ impl Page {
             paragraph(c, &mut page, &transcript, reader, 0);
             page.h += c.p(BLOCK_GAP);
             if self.dpi == 0 {
-                self.offset = (page.h - c.p(50)).max(0);
+                // Reserve room for the reply in a compact follow-up window.
+                let context = (viewport.h - c.p(80)).clamp(0, c.p(50));
+                self.offset = (page.h - context).max(0);
             }
         }
         self.dpi = c.dpi;
+        self.overflow = false;
         let mut cursor = 0;
         let mut start = rich_units(&transcript);
         for formula in &self.formulas {
-            let Some(block) =
-                expression(c, &formula.source, 20, 0).filter(|b| b.w <= width && b.h > 0)
-            else {
+            let Some(block) = expression(c, &formula.source, 20, 0).filter(|b| b.h > 0) else {
                 continue;
             };
+            if block.w > width {
+                self.overflow = true;
+                continue;
+            }
             paragraph(
                 c,
                 &mut page,
@@ -512,9 +519,18 @@ mod tests {
                     range: 0..plain.len(),
                     source: source.into(),
                 });
-                page.prepare(&c, b.w - 1, String::new, &plain, std::ptr::null_mut());
+                let viewport = r(0, 0, b.w, b.h);
+                page.prepare(
+                    &c,
+                    r(0, 0, b.w - 1, b.h),
+                    String::new,
+                    &plain,
+                    std::ptr::null_mut(),
+                );
+                assert!(page.overflow);
                 assert!(matches!(&page.body.marks[..],[(_,Mark::Paragraph(line))] if *line==plain));
-                page.prepare(&c, b.w, String::new, &plain, std::ptr::null_mut());
+                page.prepare(&c, viewport, String::new, &plain, std::ptr::null_mut());
+                assert!(!page.overflow);
                 assert!(page.body.marks.len() > 1);
             }
             ReleaseDC(std::ptr::null_mut(), dc);

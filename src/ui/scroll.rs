@@ -6,6 +6,7 @@ use crate::answer::LEADING;
 #[derive(Default)]
 pub(super) struct Scrollbar {
     pub(super) page: i32,
+    line_height: i32,
     wheel: i32,
     hot: bool,
     grab: Option<i32>,
@@ -103,13 +104,19 @@ impl App {
             GetTextMetricsW(dc, &mut metrics);
             SelectObject(dc, old);
             ReleaseDC(self.text, dc);
-            self.scroll.page = ((area.bottom - area.top) / metrics.tmHeight.max(1)).max(1);
+            self.scroll.line_height = metrics.tmHeight.max(1);
+            self.scroll.page = ((area.bottom - area.top) / self.scroll.line_height).max(1);
         }
         if self.view.editing || !self.view.has_output() {
             self.scroll.hot = false;
             self.scroll.grab = None;
             self.scroll.wheel = 0;
         }
+    }
+
+    pub(super) unsafe fn plain_height(&self) -> i32 {
+        let lines = SendMessageW(self.text, EM_GETLINECOUNT, 0, 0);
+        lines as i32 * self.scroll.line_height
     }
 
     fn has_output(&self) -> bool {

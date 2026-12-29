@@ -4,7 +4,7 @@
 
 **Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose a task. Ask follow-up questions, translate the selection or give SSAI your own instructions. **Read text** works offline, even when the text in a window or image cannot be selected.
 
-SSAI is a native Windows tray app written in Rust. The **942 KiB** portable x64 build of v0.8.4 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+SSAI is a native Windows tray app written in Rust. The **948.5 KiB** portable x64 build of v0.8.5 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
 
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
@@ -41,9 +41,11 @@ SSAI is a native Windows tray app written in Rust. The **942 KiB** portable x64 
 
 ### Working with an answer
 
+**Window placement.** SSAI checks all four sides of the selection and opens the window flush with an available edge. A wide capture can leave room above or below. The window stays [compact for a short answer](docs/compact.png) and grows as the first response arrives. When it runs out of space, scroll inside the window. If the smallest window cannot fit outside the selection, SSAI uses the corner that covers the least of it.
+
 **Reading an answer.** Solve highlights the result and separates [each numbered step](docs/steps.png). Wrapped lines and calculations line up under the step text. SSAI asks the model to mark at most one key term, value or conclusion per paragraph or step. Marked phrases appear in **bold** in both Text and Math views. **Copy answer** copies the latest response as plain text without the emphasis markers.
 
-**Follow-ups.** Type a [question below an AI answer](docs/question.png) and press <kbd>Enter</kbd> or click the up arrow. Scroll up to read the conversation. Resize the [answer window](docs/answer.png) from any edge. **Stop** ends local streaming. **Retry** (<kbd>Ctrl</kbd> + <kbd>R</kbd>) repeats the current request. A new selection or closing the window clears the conversation.
+**Follow-ups.** Type a [question below an AI answer](docs/question.png) and press <kbd>Enter</kbd> or click the up arrow. [Follow-ups keep the current window size and position](docs/compact-follow-up.png). Scroll up to read earlier messages. Drag the title bar or resize from any edge to take control of the window for this selection. **Stop** ends local streaming. **Retry** (<kbd>Ctrl</kbd> + <kbd>R</kbd>) repeats the current request. A new selection or closing the window clears the conversation.
 
 **Math.** SSAI streams [selectable Unicode](docs/math.png) and lays out standalone fractions, integrals, matrices and radicals when the answer finishes. Use **Text** to select a passage and **Math** to return to the formatted view. Wide or unsupported formulas use the text version. Code and OCR stay literal. Verify important answers and check OCR for misread symbols.
 

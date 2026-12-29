@@ -2,6 +2,7 @@
 //! thread-local borrow ends before default processing or window dragging.
 #[cfg(test)]
 mod benchmark;
+mod placement;
 mod reader;
 mod scroll;
 
@@ -9,9 +10,10 @@ use crate::{
     ai::{self, Action, Event, Job, ACTIONS},
     capture::{self, Crop, Screen},
     paint::*,
-    panel::{Button, Panel, KEY_FIELD, MIN_ANSWER, PANEL, TITLE_HEIGHT},
+    panel::{Button, Panel, KEY_FIELD, PANEL, TITLE_HEIGHT},
     settings::{self, Provider, Settings, Shortcut, LANGUAGES},
 };
+use placement::Placement;
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
@@ -64,6 +66,7 @@ struct App {
     settings: Settings,
     registered: Option<i32>,
     screen: Option<Screen>,
+    placement: Option<Placement>,
     previous: bool,
     menu_down: Option<usize>,
     crop: Option<Arc<Crop>>,
@@ -172,12 +175,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 limits.ptMaxPosition.y = work.top - info.rcMonitor.top;
                 limits.ptMaxSize.x = work.right - work.left;
                 limits.ptMaxSize.y = work.bottom - work.top;
-                let dpi = panel_dpi(
-                    GetDpiForWindow(hwnd),
-                    r(0, 0, limits.ptMaxSize.x, limits.ptMaxSize.y),
-                );
-                let min = MIN_ANSWER.scale(dpi);
-                limits.ptMinTrackSize = POINT { x: min.w, y: min.h };
+                // The native sizing loop can borrow App. During our own
+                // SetWindowPos the target already includes the view's minimum.
+                if let Some(min) = state(|a| a.view.minimum()) {
+                    limits.ptMinTrackSize = POINT { x: min.w, y: min.h };
+                }
                 return 0;
             }
         }
@@ -219,25 +221,6 @@ unsafe fn mouse() -> POINT {
 
 fn panel_dpi(dpi: u32, work: R) -> u32 {
     dpi.min((work.w * 96 / PANEL.w).min(work.h * 96 / PANEL.h).max(72) as u32)
-}
-
-const READING_SIZE: R = r(0, 0, 620, 564);
-
-fn answer_window(area: R, work: R, dpi: u32, gap: i32) -> R {
-    let size = READING_SIZE.scale(dpi);
-    let compact = PANEL.scale(dpi);
-    // Leave the question visible whenever the compact window could fit.
-    let side = (area.x - work.x).max(work.right() - area.right()) - gap;
-    let vertical = (area.y - work.y).max(work.bottom() - area.bottom()) - gap;
-    let (mut w, mut h) = (size.w.min(work.w), size.h.min(work.h));
-    if w > side && h > vertical {
-        if side >= compact.w {
-            w = side;
-        } else if vertical >= compact.h {
-            h = vertical;
-        }
-    }
-    capture::beside(area, work, w, h, gap)
 }
 
 fn resize_hit(a: R, p: POINT, dpi: u32) -> Option<u32> {
@@ -428,6 +411,7 @@ impl App {
             settings,
             registered: None,
             screen: None,
+            placement: None,
             previous: false,
             menu_down: None,
             crop: None,
@@ -581,7 +565,7 @@ impl App {
             let dc = GetDC(self.panel);
             self.math.prepare(
                 &Canvas { dc, dpi },
-                output.w,
+                output,
                 || self.conversation.transcript(),
                 &self.view.answer,
                 self.reader,
@@ -645,8 +629,9 @@ impl App {
         let (work, dpi) = capture::monitor(x, y);
         self.view.dpi = panel_dpi(dpi, work);
         let size = PANEL.scale(self.view.dpi);
-        let rect = if let Some(a) = anchor {
-            let answer = answer_window(a, work, self.view.dpi, px(14, dpi));
+        self.placement = anchor.map(|a| Placement::new(a, work));
+        let rect = if let Some(place) = self.placement {
+            let answer = place.initial(&self.view);
             self.view.resized = Some(r(0, 0, answer.w, answer.h));
             answer
         } else {
@@ -694,6 +679,10 @@ impl App {
         if IsZoomed(self.panel) != 0 {
             self.view.maximized = Some(size);
         } else {
+            if self.view.maximized.is_none() && !self.view.editing && size != self.view.bounds() {
+                // Windows can snap the window without a mouse sizing loop.
+                self.placement = None;
+            }
             self.view.maximized = None;
             if self.view.editing {
                 self.fit_view();
@@ -702,7 +691,7 @@ impl App {
             }
         }
         self.view.hover = None;
-        self.move_controls();
+        self.layout_answer();
     }
 
     // Settings retain their fixed form. Remember the answer size while the
@@ -822,11 +811,11 @@ impl App {
         self.view.reset_focus();
         self.view.needs_key = false;
         SetWindowTextW(self.key, w!(""));
-        if switching {
+        if switching && self.placement.is_none() {
             self.fit_view();
         }
         SetFocus(self.panel);
-        self.move_controls();
+        self.layout_answer();
     }
     unsafe fn save(&mut self) -> Result<(), &'static str> {
         let key = field_text(self.key);
@@ -870,6 +859,7 @@ impl App {
         SetWindowTextW(self.text, w!(""));
         self.job = None;
         self.crop = None;
+        self.placement = None;
         self.clear_conversation();
         self.view = Panel::new(self.settings.clone());
         self.scroll = scroll::Scrollbar::default();
@@ -1061,7 +1051,7 @@ impl App {
                 None
             }
         };
-        self.move_controls();
+        self.layout_answer();
     }
     unsafe fn prepare_transcript(&mut self) {
         self.choose_output();
@@ -1102,10 +1092,11 @@ impl App {
         if self.answer_start == 0 || self.view.editing || self.view.pretty {
             return;
         }
-        // Include the question and a blank line above the reply on a long thread.
+        // Include the question above the reply only if the reply still fits.
         let line = SendMessageW(self.text, EM_LINEFROMCHAR, self.answer_start, 0);
         let first = SendMessageW(self.text, EM_GETFIRSTVISIBLELINE, 0, 0);
-        SendMessageW(self.text, EM_LINESCROLL, 0, (line - 2).max(0) - first);
+        let context = if self.scroll.page >= 4 { 2 } else { 0 };
+        SendMessageW(self.text, EM_LINESCROLL, 0, (line - context).max(0) - first);
     }
     unsafe fn replies(&mut self) {
         let format = self.formats_answers();
@@ -1181,17 +1172,17 @@ impl App {
         if complete {
             self.view.busy = false;
             self.job = None;
-            self.move_controls();
-        } else if first {
-            self.move_controls();
         }
         if complete || first {
+            self.layout_answer();
             if self.view.has_history
                 && selection_range(self.text) == (self.answer_start, self.answer_start as _)
             {
                 self.show_latest_answer();
             }
             redraw(self.panel);
+        } else {
+            self.fit_answer();
         }
     }
     unsafe fn append(&mut self, update: &str) {
@@ -1278,7 +1269,7 @@ impl App {
             MathMode => {
                 self.view.pretty = !self.view.pretty;
                 self.focus(Some(MathMode));
-                self.move_controls();
+                self.layout_answer();
                 self.show_latest_answer();
             }
             SendPrompt => {
@@ -1299,6 +1290,8 @@ impl App {
                 if self.view.can_ask() && !self.view.busy && self.job.is_none() {
                     let question = field_text(self.query);
                     if !question.trim().is_empty() {
+                        // Keep this window fixed for the entire conversation.
+                        self.placement = None;
                         self.conversation
                             .ask(question.trim().into(), &self.view.answer);
                         self.view.has_query = false;
@@ -1439,7 +1432,7 @@ impl App {
                     }
                     self.view.busy = false;
                     self.view.failure = "Stopped. Retry for a new answer.".into();
-                    self.move_controls();
+                    self.layout_answer();
                 } else {
                     if self.view.preview {
                         self.view.text_only = None;
@@ -1745,6 +1738,10 @@ impl App {
         }
         match msg {
             WM_CLOSE => self.hide(),
+            WM_MOVING | WM_SIZING => {
+                self.placement = None;
+                return None;
+            }
             WM_SIZE if wp != SIZE_MINIMIZED as usize => self.sync_size(),
             WM_NCHITTEST => {
                 let mut p = POINT { x, y };
@@ -1796,10 +1793,10 @@ impl App {
                 );
                 let old_dpi = self.view.dpi;
                 self.view.dpi = panel_dpi(wp as u16 as u32, work);
+                let min = self.view.minimum();
                 if let Some(size) = &mut self.view.resized {
                     let scale =
                         |n| (n * self.view.dpi as i32 + old_dpi as i32 / 2) / old_dpi as i32;
-                    let min = MIN_ANSWER.scale(self.view.dpi);
                     size.w = scale(size.w).max(min.w).min(work.w);
                     size.h = scale(size.h).max(min.h).min(work.h);
                 }
@@ -1942,6 +1939,7 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panel::MIN_ANSWER;
 
     unsafe fn check_frame(hwnd: HWND, buf: &Buffer, maximized: bool) {
         // A custom window region would cut away painted corner pixels.
@@ -1966,21 +1964,6 @@ mod tests {
         let small = r(0, 0, 640, 500);
         let actual = PANEL.scale(panel_dpi(144, small));
         assert!(actual.w <= small.w && actual.h <= small.h);
-        for dpi in [96, 120, 144, 192] {
-            let area = r(20, 40, 200, 100).scale(dpi);
-            let gap = px(14, dpi);
-            let answer = answer_window(area, work.scale(dpi), dpi, gap);
-            assert_eq!((answer.w, answer.h), (px(620, dpi), px(564, dpi)));
-            assert_eq!(answer.y, area.bottom() + gap);
-            let narrow = r(0, 0, 790, 600).scale(dpi);
-            let side = answer_window(area, narrow, dpi, gap);
-            assert_eq!(side.x, area.right() + gap);
-            assert!(side.right() <= narrow.right());
-            let short = r(0, 0, 676, 660).scale(dpi);
-            let below = answer_window(area, short, dpi, gap);
-            assert_eq!(below.y, area.bottom() + gap);
-            assert!(below.bottom() <= short.bottom());
-        }
     }
 
     unsafe fn check_symbol(dc: HDC, area: R, background: u32) {
@@ -2159,12 +2142,130 @@ mod tests {
         SendMessageW(app.text, EM_SETSEL, start, end);
     }
 
+    unsafe fn window_bounds(hwnd: HWND) -> R {
+        let mut a = RECT::default();
+        assert_ne!(GetWindowRect(hwnd, &mut a), 0);
+        r(a.left, a.top, a.right - a.left, a.bottom - a.top)
+    }
+
+    fn side_placement() -> Placement {
+        Placement::new(r(-1500, 100, 500, 460), r(-1600, 0, 1600, 900))
+    }
+
+    unsafe fn check_placement(app: &mut App, dc: HDC) {
+        // Run the real controls offscreen with a wide selection near the bottom.
+        let begin = |app: &mut App, action, dpi| {
+            app.hide();
+            app.view.dpi = dpi;
+            app.view.editing = false;
+            app.view.action = Some(action);
+            app.view.busy = true;
+            let work = r(-1600, 0, 1600, 600).scale(dpi);
+            let area = r(-1500, 440, 1400, 100).scale(dpi);
+            app.placement = Some(Placement::new(area, work));
+            app.prepare_transcript();
+            app.layout_answer();
+            assert_eq!(window_bounds(app.panel).bottom(), area.y);
+        };
+        for dpi in [96, 120, 144, 192] {
+            begin(app, Action::Explain, dpi);
+            let (tx, job) = ai::fixture_stream();
+            app.job = Some(job);
+            tx.send(Event::Token("The answer is **five**.".into()))
+                .unwrap();
+            app.replies();
+            let small = window_bounds(app.panel);
+            assert!(
+                small.w < px(420, dpi) && small.h < px(250, dpi),
+                "{small:?}"
+            );
+            assert!(app.view.answer_rect().h >= reader::height(app.panel));
+            render_answer(app, dc, &format!("compact-{dpi}"));
+            SendMessageW(app.text, EM_SETSEL, 0, 3);
+            tx.send(Event::Token("\n\nFirst subtract seven from both sides to isolate the term with x. Then divide both sides by five. Each operation preserves equality.".into())).unwrap();
+            app.replies();
+            let medium = window_bounds(app.panel);
+            assert!(medium.h > small.h && medium.w > small.w, "{medium:?}");
+            assert_eq!(medium.bottom(), small.bottom());
+            let spare = app.view.answer_rect().h - reader::height(app.panel);
+            assert!((0..=px(6, dpi)).contains(&spare), "{spare} extra pixels");
+            assert_eq!(selection_range(app.text), (0, 3));
+            tx.send(Event::Token("\nAnother line of explanation.".repeat(50)))
+                .unwrap();
+            tx.send(Event::Done).unwrap();
+            app.replies();
+            let tall = window_bounds(app.panel);
+            assert_eq!(tall.y, 0);
+            assert_eq!(tall.bottom(), small.bottom());
+            assert!(app.view.answer_rect().h < reader::height(app.panel));
+            assert_eq!(selection_range(app.text), (0, 3));
+            begin(app, Action::Read, dpi);
+            app.job = Some(ai::fixture_text(&["One\nTwo\nThree\nFour\nFive\nSix"]));
+            app.replies();
+            assert_eq!(app.scroll.page, 6);
+            assert_eq!(window_bounds(app.panel).w, small.w);
+            assert_eq!(window_bounds(app.panel).bottom(), small.bottom());
+            render_answer(app, dc, &format!("ocr-fit-{dpi}"));
+        }
+
+        begin(app, Action::Solve, 96);
+        app.job = Some(ai::fixture_text(&["x = 5"]));
+        app.replies();
+        let before = window_bounds(app.panel);
+        render_answer(app, dc, "compact");
+        SetWindowTextW(app.query, w!("Why?"));
+        app.action(Button::Send);
+        assert_eq!(app.conversation.question, "Why?");
+        app.view.answer.clear();
+        app.view.busy = true;
+        app.prepare_transcript();
+        app.layout_answer();
+        assert_eq!(window_bounds(app.panel), before);
+        assert!(app.view.answer_rect().h >= crate::answer::LEADING);
+        app.job = Some(ai::fixture_text(&[
+            "Subtract seven on both sides.\nThen divide by five.\nThat gives the value of x.",
+        ]));
+        app.replies();
+        assert_eq!(window_bounds(app.panel), before);
+        assert!(reader::height(app.panel) > app.view.answer_rect().h);
+        let start = SendMessageW(app.text, EM_LINEFROMCHAR, app.answer_start, 0);
+        assert_eq!(SendMessageW(app.text, EM_GETFIRSTVISIBLELINE, 0, 0), start);
+        render_answer(app, dc, "compact-follow-up");
+        app.conversation
+            .ask("Show a fraction.".into(), &app.view.answer);
+        app.view.answer.clear();
+        app.prepare_transcript();
+        app.job = Some(ai::fixture_text(&[r"\[\frac{10}{2} = 5\]"]));
+        app.replies();
+        assert!(app.view.pretty && app.math.offset > 0);
+        assert_eq!(window_bounds(app.panel), before);
+        app.action(Button::MathMode);
+        assert_eq!(window_bounds(app.panel), before);
+
+        begin(app, Action::Solve, 96);
+        app.job = Some(ai::fixture_text(&[r"Result:
+\[\int_0^3 \frac{1}{\sqrt{x+1}}\,dx = 2\]"]));
+        app.replies();
+        assert!(app.view.pretty && app.math.height() <= app.view.answer_rect().h);
+        render_answer(app, dc, "math-fit");
+        begin(app, Action::Explain, 96);
+        let manual = window_bounds(app.panel);
+        app.message(app.panel, WM_MOVING, 0, 0);
+        app.job = Some(ai::fixture());
+        app.replies();
+        assert_eq!(window_bounds(app.panel), manual);
+        app.job = Some(ai::preview_fixture());
+        app.replies();
+        assert!(app.view.answer_rect().h > 0);
+        app.hide();
+    }
+
     unsafe fn check_reader(app: &mut App, dc: HDC) {
         app.view.editing = false;
         app.view.action = Some(Action::Solve);
-        app.view.resized = Some(READING_SIZE);
+        app.placement = Some(side_placement());
         app.prepare_transcript();
-        app.move_controls();
+        app.layout_answer();
         assert!(app.styled());
         let sample = "**HF (hydrogen fluoride)**\n\n\
             1. Dispersion forces: Larger electron clouds are easier to distort. This explains why the boiling point rises from HCl to HBr to HI.\n\
@@ -2191,6 +2292,9 @@ mod tests {
             check_style(app, needle, size, bold, color);
         }
         render_answer(app, dc, "steps");
+        assert_eq!(window_bounds(app.panel).x, -1000);
+        assert_eq!(app.view.answer_rect().h, reader::height(app.panel) + 4);
+        app.message(app.panel, WM_SIZING, 0, 0);
         app.view.resized = Some(r(0, 0, 520, 558));
         render_answer(app, dc, "steps-compact");
         let total = reader::height(app.panel);
@@ -2389,6 +2493,8 @@ mod tests {
         app.prepare_transcript();
         app.view.reset_focus();
         app.view.action = Some(Action::Explain);
+        app.placement = Some(side_placement());
+        app.layout_answer();
         app.job = Some(ai::fixture_text(&[
             "In 5x + 7 = 32, you multiply x by 5 and then add 7. To find x, undo those \
              operations in **reverse order**.\n\n",
@@ -2398,6 +2504,14 @@ mod tests {
         ]));
         app.replies();
         render_answer(app, dc, "explain");
+        let answer = window_bounds(app.panel);
+        app.view.editing = true;
+        app.fit_view();
+        app.return_to_answer();
+        assert_eq!(window_bounds(app.panel), answer);
+        app.placement = None;
+        app.view.resized = None;
+        app.move_controls();
         // Exercise Windows caret and selection behavior in a visible, offscreen panel.
         let style = GetWindowLongW(app.panel, GWL_EXSTYLE);
         SetWindowLongW(app.panel, GWL_EXSTYLE, WS_EX_TOOLWINDOW as _);
@@ -2522,7 +2636,7 @@ mod tests {
             0,
             (&mut limits as *mut MINMAXINFO) as _,
         );
-        let minimum = MIN_ANSWER.scale(GetDpiForWindow(hwnd));
+        let minimum = state(|a| a.view.minimum()).unwrap();
         assert_eq!(
             (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y),
             (minimum.w, minimum.h)
@@ -2684,6 +2798,7 @@ mod tests {
             app.settings = Settings::default();
             app.view = Panel::new(app.settings.clone());
             let dc = GetDC(null_mut());
+            check_placement(&mut app, dc);
             check_reader(&mut app, dc);
             let overlay = Buffer::new(dc, 620, 288).unwrap();
             let mut screen = Screen::fixture(dc);

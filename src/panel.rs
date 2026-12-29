@@ -18,6 +18,9 @@ const PROVIDER_BOX: R = r(RIGHT - 232, 194, 232, 36);
 const KEY_BOX: R = r(INNER, 284, RIGHT - INNER, 44);
 pub const KEY_FIELD: R = r(KEY_BOX.x + 14, KEY_BOX.y + 11, KEY_BOX.w - 58, 22);
 const ANSWER: R = r(MARGIN, 76, WIDTH, 339);
+const QUESTION_ROW: i32 = 54;
+const STATUS_ROW: i32 = 26;
+const MIN_TEXT: i32 = 36;
 const TEMPLATE_BOX: R = r(INNER, 234, RIGHT - INNER, 112);
 const LENGTH_BOX: R = r(196, 70, 288, 36);
 const LANGUAGE_ROW: i32 = 24;
@@ -290,6 +293,21 @@ impl Panel {
             .unwrap_or_else(|| PANEL.scale(self.dpi))
     }
 
+    pub fn minimum(&self) -> R {
+        // Leave at least one full line between the title and the footer.
+        // Editors and error messages need the extra rows of the standard form.
+        if self.editing || self.composing || self.preview || !self.failure.is_empty() {
+            return MIN_ANSWER.scale(self.dpi);
+        }
+        let question = if self.action == Some(Action::Read) {
+            0
+        } else {
+            QUESTION_ROW
+        };
+        let height = PANEL.h - ANSWER.h + MIN_TEXT + question;
+        r(0, 0, MIN_ANSWER.w, height).scale(self.dpi)
+    }
+
     // The title bar spans the window. Center the settings form and keep
     // long answers within a readable column when Windows maximizes the panel.
     fn content(&self) -> R {
@@ -357,7 +375,7 @@ impl Panel {
         a.w += dx;
         a.h += dy;
         if self.can_ask() {
-            a.h -= px(54, self.dpi);
+            a.h -= px(QUESTION_ROW, self.dpi);
         }
         a
     }
@@ -369,10 +387,18 @@ impl Panel {
                 && self.result_provider != self.draft.provider)
     }
 
+    fn show_status(&self) -> bool {
+        self.show_destination()
+            || (self.busy
+                && self.answer.is_empty()
+                && (!self.has_history
+                    || self.answer_area().h >= px(STATUS_ROW + MIN_TEXT, self.dpi)))
+    }
+
     fn body(&self) -> R {
         let mut a = self.answer_area();
-        if self.show_destination() || (self.has_history && self.busy && self.answer.is_empty()) {
-            let row = px(26, self.dpi);
+        if self.show_status() && (self.has_output() || self.show_destination()) {
+            let row = px(STATUS_ROW, self.dpi);
             a.y += row;
             a.h -= row;
         }
@@ -999,7 +1025,7 @@ impl Panel {
         let area = self.answer_area();
         let body = self.body();
         c.fill(r(area.x, c.p(TITLE_HEIGHT), area.w, 1), LINE);
-        if self.show_destination() || (self.busy && self.answer.is_empty()) {
+        if self.show_status() {
             c.text(
                 r(area.x, area.y, area.w, c.p(20)),
                 self.result_status(action),
