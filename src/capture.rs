@@ -328,7 +328,11 @@ impl Screen {
             c.shadow(bar, 14);
             c.round(bar, 14, BG, Some(OUTLINE));
             let rel = |x, y, w, h| r(x, y, w, h).scale(d).shift(bar.x, bar.y);
-            c.brand(rel(12, 10, 30, 30), Brand::Symbol);
+            let side = bar.h - 2 * c.p(10);
+            c.brand(
+                r(bar.x + c.p(12), bar.y + c.p(10), side, side),
+                Brand::Symbol,
+            );
             c.text(
                 rel(50, 0, 170, 50),
                 "Drag to select an area",

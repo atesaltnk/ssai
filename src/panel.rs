@@ -521,11 +521,19 @@ impl Panel {
         self.place(r(MARGIN, 14, 32, 32))
     }
 
+    pub fn logo_rect(&self) -> R {
+        let top = px(13, self.dpi);
+        let side = px(TITLE_HEIGHT, self.dpi) - 2 * top;
+        // Scale the tightly cropped 827 × 348 export from its square tile.
+        let width = (side * 827 + 174) / 348;
+        r(px(MARGIN - 5, self.dpi), top, width, side)
+    }
+
     pub fn draw_mark(&self, c: &Canvas, a: R) {
         let action = self.action.unwrap_or(Action::Explain);
         c.surface(a, 9, 0x1b304f, 0x152640, 0x2a456a);
         if self.busy {
-            c.activity(a.centered(c.p(20), c.p(20)), self.activity_angle);
+            c.activity(a, self.activity_angle);
         } else {
             c.button_icon(a, crate::capture::icon(action), c.p(21), BLUE);
         }
@@ -534,8 +542,7 @@ impl Panel {
     fn titlebar(&self, c: &Canvas) {
         let s = |x, y, w, h| r(x, y, w, h).scale(c.dpi);
         if self.editing {
-            // The supplied tile has a five-pixel inset to the visible mark.
-            c.brand(s(MARGIN - 5, 13, 82, 34), Brand::Logo);
+            c.brand(self.logo_rect(), Brand::Logo);
             c.fill(s(110, 21, 1, 18), OUTLINE);
             for (b, label) in [(General, "General"), (Answers, "Answers")] {
                 let a = self.rect(b);
@@ -607,20 +614,33 @@ impl Panel {
             // no font bearings or ClearType color fringes on the symbols.
             let ink = if hot { INK } else { SUB };
             let stroke = c.p(1);
+            // Snap both sides together, including the wider maximized targets.
+            let centered = |w, h| a.centered(w + (a.w - w) % 2, h + (a.h - h) % 2);
             let outline = |bounds: R| {
                 c.fill(bounds, ink);
                 c.fill(bounds.inset(stroke), fill);
             };
             match button {
-                Minimize => c.fill(a.centered(c.p(10), stroke), ink),
+                Minimize => {
+                    let bar = centered(c.p(10), stroke);
+                    if bar.h == stroke {
+                        c.fill(bar, ink);
+                    } else {
+                        // Split a stroke between the two central pixel rows.
+                        c.tint(bar, ink, 144);
+                        if bar.h > 2 {
+                            c.fill(r(bar.x, bar.y + 1, bar.w, bar.h - 2), ink);
+                        }
+                    }
+                }
                 Maximize if self.maximized.is_some() => {
-                    let pair = a.centered(c.p(11), c.p(11));
+                    let pair = centered(c.p(11), c.p(11));
                     let offset = c.p(3);
                     let back = r(pair.x + offset, pair.y, pair.w - offset, pair.h - offset);
                     outline(back);
                     outline(back.shift(-offset, offset));
                 }
-                Maximize => outline(a.centered(c.p(10), c.p(10))),
+                Maximize => outline(centered(c.p(10), c.p(10))),
                 Close => c.button_icon(a, Icon::Close, c.p(16), ink),
                 _ => unreachable!(),
             }
@@ -683,7 +703,7 @@ impl Panel {
             (70, Icon::Length, "Answer length"),
             (126, Icon::Globe, "Translate to"),
         ] {
-            c.icon(s(INNER, y + 8, 20, 20), icon, BLUE);
+            c.button_icon(s(INNER, y, 20, 36), icon, c.p(20), BLUE);
             c.text(s(LABEL, y, 124, 36), label, 15, false, INK, DT_LEFT);
         }
         c.round(self.place(LENGTH_BOX), 9, INPUT, Some(LINE));
@@ -697,7 +717,7 @@ impl Panel {
         }
         self.language_field(c);
         c.round(s(MARGIN, 184, WIDTH, 178), 14, GROUP, Some(LINE));
-        c.icon(s(INNER, 199, 20, 20), Icon::Pencil, BLUE);
+        c.button_icon(s(INNER, 190, 20, 38), Icon::Pencil, c.p(20), BLUE);
         c.text(
             s(LABEL, 190, 150, 38),
             "Custom prompt",
@@ -724,9 +744,10 @@ impl Panel {
             "You can edit this prompt before sending each selection."
         };
         let error = !self.error.is_empty() || self.needs_key || (self.remove_key && !self.has_key);
-        c.icon(
-            s(MARGIN, 381, 18, 18),
+        c.button_icon(
+            s(MARGIN, 371, 18, 38),
             if error { Icon::Alert } else { Icon::Info },
+            c.p(18),
             if error { WARNING } else { MUTED },
         );
         c.note(
@@ -782,7 +803,7 @@ impl Panel {
         ] {
             let row = self.rect(control);
             let column = r(self.content().x + c.p(INNER), row.y, c.p(20), row.h);
-            c.icon(column.centered(c.p(20), c.p(20)), icon, BLUE);
+            c.button_icon(column, icon, c.p(20), BLUE);
             let left = self.content().x + c.p(LABEL);
             c.text(
                 r(left, row.y, row.x - left - c.p(8), row.h),
@@ -813,9 +834,10 @@ impl Panel {
         if !self.has_key && self.focus != Some(Key) {
             let mut label = r(field.x + c.p(14), field.y, field.w - c.p(62), field.h);
             let hint = if self.saved_key {
-                c.icon(
-                    r(label.x, field.y, c.p(18), field.h).centered(c.p(18), c.p(18)),
+                c.button_icon(
+                    r(label.x, field.y, c.p(18), field.h),
                     Icon::Shield,
+                    c.p(18),
                     SUCCESS,
                 );
                 label.x += c.p(26);
@@ -908,12 +930,13 @@ impl Panel {
             }
         };
         let row = |y| self.place(r(MARGIN, y, WIDTH, 26));
-        let symbol = |a: R| r(a.x, a.y, c.p(18), a.h).centered(c.p(18), c.p(18));
+        let symbol = |a: R| r(a.x, a.y, c.p(18), a.h);
         let label = |a: R| r(a.x + c.p(26), a.y, a.w - c.p(26), a.h);
         let note = row(353);
-        c.icon(
+        c.button_icon(
             symbol(note),
             if warning { Icon::Alert } else { Icon::Info },
+            c.p(18),
             if warning { WARNING } else { MUTED },
         );
         c.note(
@@ -958,7 +981,7 @@ impl Panel {
                 "Windows stores your key. Read text works offline."
             };
             let help = row(379);
-            c.icon(symbol(help), Icon::Read, MUTED);
+            c.button_icon(symbol(help), Icon::Read, c.p(18), MUTED);
             c.note(label(help), hint, 14, SUB, DT_LEFT);
         }
     }
@@ -1044,7 +1067,7 @@ impl Panel {
             };
             let message = r(body.x, top, body.w, area.bottom() - top + c.p(8));
             let icon = r(message.x, message.y + c.p(1), c.p(18), c.p(18));
-            c.icon(icon, Icon::Alert, WARNING);
+            c.button_icon(icon, Icon::Alert, c.p(18), WARNING);
             let text = r(
                 message.x + c.p(26),
                 message.y,
@@ -1122,11 +1145,7 @@ impl Panel {
             let size = if room < c.p(80) { 12 } else { 13 };
             let w = c.note_width(source, size) + 1;
             let dx = if room >= w + c.p(24) {
-                c.icon(
-                    r(area.x, run.y, c.p(18), run.h).centered(c.p(18), c.p(18)),
-                    icon,
-                    MUTED,
-                );
+                c.button_icon(r(area.x, run.y, c.p(18), run.h), icon, c.p(18), MUTED);
                 c.p(24)
             } else {
                 0
@@ -1237,7 +1256,7 @@ fn language_label(i: usize) -> &'static str {
 }
 
 #[cfg(test)]
-mod centering;
+pub(crate) mod centering;
 #[cfg(test)]
 mod tests {
     use super::*;

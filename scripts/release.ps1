@@ -5,8 +5,8 @@ $ErrorActionPreference = 'Stop'
 $previous = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location "$PSScriptRoot\.."
 try {
-    cargo test --locked --quiet panel::centering::native_centering -- --exact
-    if ($LASTEXITCODE) { throw 'Native button alignment check failed.' }
+    cargo test --locked --quiet native_centering
+    if ($LASTEXITCODE) { throw 'Native icon or button alignment check failed.' }
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$HOME\.cargo" }
     $env:CARGO_ENCODED_RUSTFLAGS = @(
         '-Ctarget-feature=+crt-static'

@@ -2075,7 +2075,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_icon_preserves_the_supplied_artwork_on_light_and_dark_backgrounds() {
+    fn native_centering_shell_icons() {
         unsafe {
             let dc = GetDC(null_mut());
             let bitmap = Buffer::new(dc, 256, 256).unwrap();
@@ -2084,9 +2084,32 @@ mod tests {
                 dc: bitmap.dc,
                 dpi: 96,
             };
-            for size in [
-                16, 20, 24, 28, 30, 32, 36, 40, 44, 48, 56, 60, 64, 72, 80, 96, 128, 256,
-            ] {
+            // Enumerate every directory entry so a newly added size is tested
+            // even if Windows can synthesize it from another resource.
+            let ico = include_bytes!("../assets/ssai.ico");
+            let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+            let sizes: Vec<_> = ico[6..6 + count * 16]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|entry| {
+                    assert_eq!(entry[0], entry[1]);
+                    if entry[0] == 0 {
+                        256
+                    } else {
+                        i32::from(entry[0])
+                    }
+                })
+                .collect();
+            for dpi in [96, 120, 144, 168, 192] {
+                for side in [16, 24] {
+                    assert!(
+                        sizes.contains(&px(side, dpi)),
+                        "Missing {side} at {dpi} DPI"
+                    );
+                }
+            }
+            for size in sizes {
                 let icon = LoadImageW(
                     GetModuleHandleW(null()),
                     1usize as _,
@@ -2102,6 +2125,14 @@ mod tests {
                         DrawIconEx(canvas.dc, 0, 0, icon, size, size, 0, null_mut(), DI_NORMAL),
                         0
                     );
+                    if background == BG {
+                        crate::panel::centering::mark(
+                            &canvas,
+                            r(0, 0, size, size),
+                            size <= 48,
+                            &format!("Windows {size}px"),
+                        );
+                    }
                     if size <= 48 {
                         // Small shell assets have a wider, higher-contrast mark.
                         let rgb = |x, y| {
@@ -2990,8 +3021,13 @@ mod tests {
                 app.view.draw(&Canvas { dc: buf.dc, dpi });
                 check_frame(app.panel, &buf, false);
                 let pixel = |x, y| GetPixel(buf.dc, px(x, dpi), px(y, dpi));
-                check_symbol(buf.dc, r(15, 13, 34, 34).scale(dpi), BG);
-                assert_eq!(pixel(93, 30), bgr(INK), "{dpi} DPI lettering");
+                let logo = app.view.logo_rect();
+                check_symbol(buf.dc, r(logo.x, logo.y, logo.h, logo.h), BG);
+                assert_eq!(
+                    GetPixel(buf.dc, logo.right() - px(2, dpi), px(30, dpi)),
+                    bgr(INK),
+                    "{dpi} DPI lettering"
+                );
                 snapshot(&buf, &format!("settings-{dpi}"));
                 assert_eq!(
                     app.view.hit(px(440, dpi), px(224, dpi)),

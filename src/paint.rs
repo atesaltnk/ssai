@@ -547,32 +547,31 @@ impl Canvas {
         }
     }
 
-    pub fn activity(&self, rect: R, angle: i32) {
+    pub fn activity(&self, face: R, angle: i32) {
         unsafe {
             let g = Graphic::new(self.dc);
-            let a = rect.inset(self.p(3));
-            for (color, sweep) in [(ACTIVE_EDGE, 360.), (BLUE, 108.)] {
-                let pen = g.pen(color, self.p(2) as f32);
-                gp::GdipDrawArc(
-                    g.0,
-                    pen,
-                    a.x as _,
-                    a.y as _,
-                    (a.w - 1) as _,
-                    (a.h - 1) as _,
-                    angle as f32,
-                    sweep,
-                );
-                gp::GdipDeletePen(pen);
-            }
+            let a = face.inset(self.p(8));
+            let width = self.p(2) as f32;
+            let x = a.x as f32 + (width - 1.) / 2.;
+            let y = a.y as f32 + (width - 1.) / 2.;
+            let w = a.w as f32 - width;
+            let h = a.h as f32 - width;
+            // Keep the track fixed as the highlighted segment rotates.
+            let track = g.pen(ACTIVE_EDGE, width);
+            gp::GdipDrawEllipse(g.0, track, x, y, w, h);
+            gp::GdipDeletePen(track);
+            gp::GdipSetClipRectI(g.0, a.x, a.y, a.w, a.h, gp::CombineModeIntersect);
+            let pen = g.pen(BLUE, width);
+            gp::GdipDrawArc(g.0, pen, x, y, w, h, angle as f32, 108.);
+            gp::GdipDeletePen(pen);
         }
     }
-    pub fn icon(&self, rect: R, icon: Icon, color: u32) {
+    fn icon(&self, rect: R, icon: Icon, color: u32, offset: (f32, f32)) {
         use Icon::*;
         let s = rect.w.min(rect.h) as f32 / 24.;
         // GDI+ strokes are centered on pixel coordinates, unlike RECT edges.
-        let x = rect.x as f32 + (rect.w as f32 - 1. - 24. * s) / 2.;
-        let y = rect.y as f32 + (rect.h as f32 - 1. - 24. * s) / 2.;
+        let x = rect.x as f32 + (rect.w as f32 - 1. - 24. * s) / 2. + offset.0;
+        let y = rect.y as f32 + (rect.h as f32 - 1. - 24. * s) / 2. + offset.1;
         unsafe {
             let g = Graphic::new(self.dc);
             let width = match icon {
