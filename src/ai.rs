@@ -45,12 +45,6 @@ pub const ACTIONS: [Action; 6] = [
     Action::Custom,
 ];
 
-// Two independent vision providers, then OpenRouter's rotating free pool.
-const VISION_MODELS: [&str; 3] = [
-    "particle-ai/particle-1:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "openrouter/free",
-];
 const GROQ_MODEL: &str = "qwen/qwen3.8-27b";
 
 const EMPHASIS: &str =
@@ -429,11 +423,15 @@ pub fn start(
     })
 }
 
-fn options(provider: Provider, image: bool, task: &Task) -> Value {
+fn options(provider: Provider, task: &Task) -> Value {
     use serde_json::json;
     let mut body = match provider {
-        Provider::OpenRouter if image => json!({"models": VISION_MODELS, "stream": true}),
-        Provider::OpenRouter => json!({"model": "openrouter/free", "stream": true}),
+        // The free router filters for image support when the message includes
+        // a crop. Keep the output budget for the answer on reasoning models.
+        Provider::OpenRouter => json!({
+            "model": "openrouter/free", "stream": true,
+            "reasoning": {"enabled": false}
+        }),
         // Groq meters the same model under different account plans. Only
         // enable a Groq key after the user confirms its Free plan in Settings.
         Provider::Groq => json!({
@@ -452,7 +450,7 @@ fn options(provider: Provider, image: bool, task: &Task) -> Value {
 }
 
 fn text_body(provider: Provider, text: &str, task: &Task) -> Result<Vec<u8>> {
-    let mut body = options(provider, false, task);
+    let mut body = options(provider, task);
     let mut messages = task.continuation();
     let task = task.prompt();
     let prompt = format!(
@@ -480,7 +478,7 @@ fn request_body(provider: Provider, crop: &Crop, task: &Task) -> Result<Vec<u8>>
     }
     // Append the base64 directly; avoid copying the largest field through a JSON tree.
     let prompt = serde_json::to_string(&task.prompt()).map_err(|e| e.to_string())?;
-    let mut body = options(provider, true, task).to_string();
+    let mut body = options(provider, task).to_string();
     body.pop(); // Reopen the options object to append the image in place.
     body.reserve(image.len() * 4 / 3 + 1400);
     body.push_str(r#","messages":[{"role":"user","content":[{"type":"text","text":"#);
@@ -528,6 +526,29 @@ fn api_error(provider: Provider, status: u32, error: &Value) -> Failure {
         && (message.contains("provider preferences") || message.contains("allowed providers"))
     {
         return "Your OpenRouter provider settings exclude these free models.".into();
+    }
+    if provider == Provider::OpenRouter && code == 429 {
+        // Text-only requests share account limits. Only offer OCR as an
+        // alternative when a different free model could still serve it.
+        if message.contains("free-models-per-day") {
+            return "OpenRouter daily free quota reached (429). Resets at 00:00 UTC.".into();
+        }
+        if message.contains("free-models-per-min") {
+            return "OpenRouter minute limit reached (429). Retry in a minute.".into();
+        }
+        let metadata = &error["metadata"];
+        if !metadata["provider_code"].is_null()
+            || message.contains("upstream")
+            || metadata["raw"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("upstream"))
+        {
+            return Failure {
+                message: "Free model busy (429). Retry to let OpenRouter choose again.".into(),
+                offer_text: true,
+                reconnect: false,
+            };
+        }
     }
     let name = provider.name();
     let message = match code {
@@ -735,7 +756,7 @@ unsafe fn stream(
         // Keep failed sessions and stale connections out of future captures,
         // including after sleep, VPN changes or a network switch.
         let session = Handle::new(WinHttpOpen(
-            w!("SSAI/0.8"),
+            wide(concat!("SSAI/", env!("CARGO_PKG_VERSION"))).as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
@@ -994,6 +1015,10 @@ mod tests {
             assert!(!String::from_utf8_lossy(&plain).contains("image_url"));
             for bytes in [image, plain] {
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
+                if provider == OpenRouter {
+                    assert_eq!(body["model"], "openrouter/free");
+                    assert!(body.get("models").is_none());
+                }
                 let m = body["messages"].as_array().unwrap();
                 assert_eq!(m.len(), 5);
                 assert_eq!(m[1], json!({"role":"assistant","content":"a"}));
@@ -1109,7 +1134,11 @@ mod tests {
             input.read_exact(&mut body).unwrap();
             let posted: Value = serde_json::from_slice(&body).unwrap();
             match provider {
-                OpenRouter => assert_eq!(posted["models"], json!(VISION_MODELS)),
+                OpenRouter => {
+                    assert_eq!(posted["model"], "openrouter/free");
+                    assert!(posted.get("models").is_none());
+                    assert_eq!(posted["reasoning"]["enabled"], false);
+                }
                 Groq => {
                     assert_eq!(posted["model"], "qwen/qwen3.8-27b");
                     assert!(posted.get("models").is_none());
@@ -1172,11 +1201,9 @@ mod tests {
                 &request_body(OpenRouter, &crop, &sample(action, "English")).unwrap(),
             )
             .unwrap();
-            assert!(payload["model"].is_null());
-            assert_eq!(payload["models"], json!(VISION_MODELS));
-            assert!(VISION_MODELS
-                .iter()
-                .all(|model| model.ends_with(":free") || *model == "openrouter/free"));
+            assert_eq!(payload["model"], "openrouter/free");
+            assert!(payload.get("models").is_none());
+            assert_eq!(payload["reasoning"]["enabled"], false);
             assert_eq!(payload["stream"], true);
             let parts = &payload["messages"][0]["content"];
             assert_eq!(parts[0]["text"], sample(action, "English").prompt());
@@ -1332,6 +1359,36 @@ mod tests {
                 .message,
             PRIVACY_MESSAGE
         );
+    }
+
+    #[test]
+    fn openrouter_distinguishes_account_limits_from_model_capacity() {
+        for (limit, hint) in [
+            ("free-models-per-day", "00:00 UTC"),
+            ("free-models-per-minute", "in a minute"),
+        ] {
+            let error = json!({"message":format!("Rate limit exceeded: {limit}")});
+            let failure = api_error(OpenRouter, 429, &error);
+            assert!(failure.message.contains(hint));
+            assert!(!failure.offer_text && !failure.reconnect);
+            assert!(!api_error(Groq, 429, &error).message.contains(hint));
+        }
+        for metadata in [
+            json!({"raw":"Rate-limited upstream: private input"}),
+            json!({"provider_code":"resource_exhausted"}),
+        ] {
+            let error =
+                json!({"code":429, "message":"Provider returned error", "metadata":metadata});
+            let failure = api_error(OpenRouter, 429, &error);
+            assert!(failure.offer_text && !failure.reconnect);
+            assert!(failure.message.contains("model busy"));
+            assert!(!failure.message.contains("private input"));
+            let event = format!("data: {}\n\n", json!({"error":error}));
+            let streamed = Decoder::default()
+                .push(event.as_bytes(), |_| ())
+                .unwrap_err();
+            assert_eq!(streamed.message, failure.message);
+        }
     }
 
     #[test]

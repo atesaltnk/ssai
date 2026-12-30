@@ -4,7 +4,7 @@
 
 **Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose a task. Ask follow-up questions, translate the selection or give SSAI your own instructions. **Read text** works offline, even when the text in a window or image cannot be selected.
 
-SSAI is a native Windows tray app written in Rust. The **970 KiB** portable x64 build of v0.9.1 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+SSAI is a native Windows tray app written in Rust. The **970.5 KiB** portable x64 build of v0.9.2 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
 
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
@@ -94,9 +94,9 @@ Avoid capturing secrets or private conversations. Stopping a stream cannot recal
 
 ### Free plans and limits
 
-- **OpenRouter** uses `particle-ai/particle-1:free`, `google/gemma-4-26b-a4b-it:free` and `openrouter/free` for images. Text-only retries use `openrouter/free`. There is no paid model fallback.
+- **OpenRouter** uses the [Free Models Router](https://openrouter.ai/docs/guides/routing/routers/free-models-router) (`openrouter/free`) for images, reviewed text and follow-ups. It selects an available free model with image support when the request includes a crop. The model can change between requests. There is no paid fallback.
 - **Groq** uses `qwen/qwen3.8-27b`. SSAI relies on your Free plan confirmation and cannot verify billing from a key. A paid organization can incur charges. Check the plan again if the account changes.
-- SSAI never switches providers automatically. A **429** indicates a rate limit. Wait for quota to reset. For OCR errors, check Windows language packs and crop closer to the text. Protected windows or video may appear blank.
+- SSAI never switches providers automatically. A **429** can mean a busy model or an account limit. If an OpenRouter model is busy, **Retry** lets the router choose again. If you reach a [free account limit](https://openrouter.ai/docs/api-reference/limits), wait for the limit to reset. The daily allowance resets at 00:00 UTC. For OCR errors, check Windows language packs and crop closer to the text. Protected windows or video may appear blank.
 
 ## Build from source
 
