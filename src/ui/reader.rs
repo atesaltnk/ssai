@@ -8,6 +8,47 @@ use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEA
 pub(super) const ID: usize = 15;
 const TWIPS: i32 = 15; // 1440 twips per inch / 96 logical pixels per inch
 
+// A long header can skip a default tab stop while the numbers below it do
+// not. Measure the widest cell in each column with the plain EDIT's font.
+// Only the stops change; the copied or reviewed text keeps its original tabs.
+pub(super) unsafe fn table_tabs(edit: HWND, text: &str, dpi: u32) {
+    if !text.contains('\t') {
+        SendMessageW(edit, EM_SETTABSTOPS, 0, 0);
+        return;
+    }
+    let dc = GetDC(edit);
+    let old = SelectObject(dc, SendMessageW(edit, WM_GETFONT, 0, 0) as _);
+    let measure = |s: &str| {
+        let label = wide(s);
+        let mut size = SIZE::default();
+        GetTextExtentPoint32W(dc, label.as_ptr(), (label.len() - 1) as _, &mut size);
+        size.cx
+    };
+    // EM_SETTABSTOPS takes quarter-character dialog units.
+    let unit =
+        ((measure("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") / 26 + 1) / 2).max(1);
+    let mut stops = Vec::<i32>::new();
+    for line in text.lines() {
+        let Some((prefix, _)) = line.rsplit_once('\t') else {
+            continue;
+        };
+        for (i, cell) in prefix.split('\t').take(32).enumerate() {
+            if stops.len() == i {
+                stops.push(0);
+            }
+            stops[i] = stops[i].max(measure(cell));
+        }
+    }
+    SelectObject(dc, old);
+    ReleaseDC(edit, dc);
+    let mut x = 0;
+    for stop in &mut stops {
+        x += *stop + px(16, dpi);
+        *stop = (4 * x + unit - 1) / unit;
+    }
+    SendMessageW(edit, EM_SETTABSTOPS, stops.len(), stops.as_ptr() as _);
+}
+
 impl App {
     pub(super) fn formats_answers(&self) -> bool {
         match self.view.action {

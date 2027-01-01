@@ -116,4 +116,4 @@ try {
 python benchmarks/report.py target/measurements target/report
 ```
 
-The harness overwrites the corresponding local CSV on each invocation. Keep batches in separate `solve-*.csv` files if you need to combine them. A failed request leaves its row in the CSV and fails the test; an observed 429 ends the batch early. Running **all** ignored tests also runs a separate live provider test. Use the exact filters above to control quota.
+The harness overwrites the corresponding local CSV on each invocation. Keep batches in separate `solve-*.csv` files if you need to combine them. A failed request leaves its row in the CSV and fails the test; an observed 429 ends the batch early. Running **all** ignored tests also runs separate live provider tests. Use the exact filters above to control quota. For comparisons with v0.7.3, note that v0.9.4 enlarges small Solve images and enables Groq reasoning.

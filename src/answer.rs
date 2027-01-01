@@ -495,6 +495,17 @@ fn atom(s: &mut &str, depth: usize) -> Option<String> {
     }
     *s = &s[ch.len_utf8()..];
     if matches!(ch, '_' | '^') {
+        // Models also use calculator syntax inside math delimiters, e.g. 10^-3.
+        if ch == '^' {
+            if let Some(digits) = s.strip_prefix(['-', '−', '+']) {
+                let count = digits.bytes().take_while(u8::is_ascii_digit).count();
+                if count > 0 {
+                    let sign = if s.starts_with('+') { '+' } else { '−' };
+                    *s = &digits[count..];
+                    return Some(script(&format!("{sign}{}", &digits[..count]), true));
+                }
+            }
+        }
         let arg = argument(s, depth)?;
         return Some(script(&arg, ch == '^'));
     }
@@ -539,7 +550,17 @@ fn atom(s: &mut &str, depth: usize) -> Option<String> {
                 ("2", "3") => "⅔".into(),
                 ("1", "4") => "¼".into(),
                 ("3", "4") => "¾".into(),
-                _ => format!("{}/{}", wrap(num), wrap(den)),
+                _ => {
+                    let fraction = format!("{}/{}", wrap(num), wrap(den));
+                    // A following power or juxtaposed factor applies to the
+                    // whole fraction, not only its denominator.
+                    if s.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '^' | '_' | '('))
+                    {
+                        format!("({fraction})")
+                    } else {
+                        fraction
+                    }
+                }
             })
         }
         "sqrt" => {
@@ -561,6 +582,25 @@ fn atom(s: &mut &str, depth: usize) -> Option<String> {
         }
         "begin" | "end" => {
             let env = group(s)?;
+            if name == "begin" && env == "array" {
+                *s = s.trim_start();
+                let _alignment = group(s)?;
+                // Keep cell boundaries, including empty values, in selectable
+                // text. Dropping '&' would merge adjacent numbers.
+                let rows = matrix_rows(s, env)?;
+                let mut lines = Vec::new();
+                for row in rows {
+                    if row.len() == 1 && row[0] == r"\hline" {
+                        continue;
+                    }
+                    let values = row
+                        .into_iter()
+                        .map(|cell| math(cell.trim_start_matches(r"\hline").trim(), depth + 1))
+                        .collect::<Vec<_>>();
+                    lines.push(format!("| {} |", values.join(" | ")));
+                }
+                return Some(lines.join("\n"));
+            }
             if name == "begin" && matrix(env) {
                 let rows = matrix_rows(s, env)?;
                 let rows = rows
@@ -804,6 +844,16 @@ W = −(4.0 kg)(9.8 m/s²)(5.0 m) ≈ −196 J ≈ −200 J";
         check(
             r"$$\begin{aligned}a&=1\\b&=2\end{aligned}$$",
             "a = 1\nb = 2",
+        );
+    }
+
+    #[test]
+    fn math_keeps_signed_powers_and_table_values_separate_when_streamed() {
+        check(r"$10^-12 \times \frac{2}{5}x$", "10⁻¹² × (2/5)x");
+        check(r"$\frac{a}{b}^2$", "(a/b)²");
+        check(
+            r"\[\begin{array}{c|rr}\hline A&12&3\\B&&-4\\\hline\end{array}\]",
+            "| A | 12 | 3 |\n| B | | −4 |",
         );
     }
 

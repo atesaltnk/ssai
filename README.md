@@ -4,7 +4,7 @@
 
 **Select part of your screen and get an answer beside it.** Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>, drag around a question, then choose a task. Ask follow-up questions, translate the selection or give SSAI your own instructions. **Read text** works offline, even when the text in a window or image cannot be selected.
 
-SSAI is a native Windows tray app written in Rust. The **979 KiB** portable x64 build of v0.9.3 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
+SSAI is a native Windows tray app written in Rust. The **1,022 KiB** portable x64 build of v0.9.4 includes the interface, math renderer and artwork. Windows handles OCR locally. AI answers stream from the provider you choose, so there is no model to download or dedicated GPU requirement.
 
 **[Download for Windows x64](https://github.com/atesaltnk/ssai/releases/latest/download/ssai.exe)** · [Release notes and checksum](https://github.com/atesaltnk/ssai/releases/latest) · [Benchmarks](#benchmarks) · [Privacy](#privacy-and-data-flow) · [Build](#build-from-source)
 
@@ -51,6 +51,10 @@ SSAI is a native Windows tray app written in Rust. The **979 KiB** portable x64 
 
 **Math.** SSAI streams [selectable Unicode](docs/math.png) and lays out standalone fractions, integrals, matrices and radicals when the answer finishes. Use **Text** to select a passage and **Math** to return to the formatted view. Wide or unsupported formulas use the text version. Code and OCR stay literal. Verify important answers and check OCR for misread symbols.
 
+**Tables and charts.** Include the question, row labels, headers, units and any axis labels in your selection. **Solve** asks the model to show which values it used and to check the result before replying. For charts, it asks the model to check the scale and legend. Follow-ups ask the model to recheck the original source. The model can still misread a value or make a calculation error.
+
+**Copying a table.** **Read text** uses word positions to recover rows in aligned numeric tables. When it detects a grid, it separates cells with tabs so you can paste them into a spreadsheet. Consecutive tabs preserve an empty cell. Check merged headers, wrapped rows and symbols before relying on the result. Windows OCR can miss characters, and ambiguous layouts may retain the original OCR reading order.
+
 <p align="center">
   <img src="docs/follow-up.png" width="48%" alt="A follow-up asking why the solution subtracts seven">
   <img src="docs/math-display.png" width="48%" alt="An integral with a fraction and a square root, followed by a two-by-two identity matrix">
@@ -83,7 +87,7 @@ These numbers describe one machine, a short prompt and one network session. Four
 
 | Step | What happens |
 | --- | --- |
-| Capture | SSAI freezes the desktop in memory on demand. The blue overlay is drawn in a separate buffer. Only the original selected pixels go into the crop, with the long edge capped at 1,800 px. |
+| Capture | SSAI freezes the desktop in memory on demand. The blue overlay is drawn in a separate buffer. Only selected pixels go into the crop. The limit is 3.24 megapixels with a maximum edge of 3,200 px. Solve, Explain and Custom enlarge small selections before encoding a single PNG. |
 | Read text | Windows OCR processes the crop on the device using an installed recognition language. This action needs no API key or internet connection. |
 | Solve, Explain, Brief info, Translate, Custom | SSAI sends the crop as a PNG with the task and instructions over HTTPS to the selected provider. Only Custom includes your custom instructions. **Save & send** submits a pending request if a key was missing. |
 | Image request fails | Some failures offer an editable OCR preview. **Send text only** sends the reviewed text and prompt in a separate request. **Retry image** resends the crop. |
@@ -95,7 +99,7 @@ Avoid capturing secrets or private conversations. Stopping a stream cannot recal
 ### Free plans and limits
 
 - **OpenRouter** uses the [Free Models Router](https://openrouter.ai/docs/guides/routing/routers/free-models-router) (`openrouter/free`) for images, reviewed text and follow-ups. It selects an available free model with image support when the request includes a crop. The model can change between requests. There is no paid fallback.
-- **Groq** uses `qwen/qwen3.8-27b`. SSAI relies on your Free plan confirmation and cannot verify billing from a key. A paid organization can incur charges. Check the plan again if the account changes.
+- **Groq** uses `qwen/qwen3.8-27b`. Solve and its follow-ups use medium reasoning effort within the same request. This can use more of your free token allowance and delay the first visible text. SSAI relies on your Free plan confirmation and cannot verify billing from a key. A paid organization can incur charges. Check the plan again if the account changes.
 - SSAI never switches providers automatically. A **429** can mean a busy model or an account limit. If an OpenRouter model is busy, **Retry** lets the router choose again. If you reach a [free account limit](https://openrouter.ai/docs/api-reference/limits), wait for the limit to reset. The daily allowance resets at 00:00 UTC. For OCR errors, check Windows language packs and crop closer to the text. Protected windows or video may appear blank.
 
 ## Build from source
@@ -114,6 +118,8 @@ cargo clippy --locked --all-targets -- -D warnings
 The [release script](scripts/release.ps1) remaps build paths and prints the SHA-256 of `target\x86_64-pc-windows-msvc\release\ssai.exe`. For a local build, `cargo build --release --locked` also works. Quit SSAI before replacing a running copy.
 
 Default tests use synthetic images, simulated streams and a loopback HTTP server. The [benchmark instructions](benchmarks/README.md#reproduce-the-measurements) separate offline tests from requests that consume provider quota. Avoid running all ignored tests together.
+
+Run `cargo test --locked installed_recognizer -- --ignored --nocapture` to check the local Windows OCR engine on an equation and a Turkish table. The optional `live_table_math`, `live_fraction_math`, `live_chart_math` and `live_free_vision` tests each send a synthetic image to your selected provider and check the answer. Run one at a time, for example `cargo test --locked live_table_math -- --ignored --nocapture`. These checks consume quota and results can vary by model.
 
 | Source | Responsibility |
 | --- | --- |

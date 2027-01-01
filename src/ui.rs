@@ -534,6 +534,9 @@ impl App {
                 );
             }
             self.fonts = Some((dpi, fonts));
+            if self.view.preview || self.view.action == Some(Action::Read) {
+                reader::table_tabs(self.plain, &self.view.answer, dpi);
+            }
         }
         let output = self.view.answer_rect();
         if self.styled() {
@@ -1093,6 +1096,7 @@ impl App {
                 )
             }
         } else {
+            SendMessageW(self.plain, EM_SETTABSTOPS, 0, 0);
             let history = history.replace('\r', "").replace('\n', "\r\n");
             SetWindowTextW(self.text, wide(&history).as_ptr());
             GetWindowTextLengthW(self.text) as usize
@@ -1173,6 +1177,9 @@ impl App {
             SendMessageW(self.text, EM_SETREADONLY, 0, 0);
         }
         if !update.is_empty() {
+            if self.view.preview || self.view.action == Some(Action::Read) {
+                reader::table_tabs(self.plain, &update, self.view.dpi);
+            }
             self.append(&update);
         }
         if !formulas.is_empty() {
@@ -2286,7 +2293,7 @@ mod tests {
             app.layout_answer();
             assert_eq!(window_bounds(app.panel).bottom(), area.y);
         };
-        for dpi in [96, 120, 144, 192] {
+        for dpi in [96, 120, 144, 168, 192] {
             begin(app, Action::Explain, dpi);
             let (tx, job) = ai::fixture_stream();
             app.job = Some(job);
@@ -2325,6 +2332,21 @@ mod tests {
             assert_eq!(window_bounds(app.panel).w, small.w);
             assert_eq!(window_bounds(app.panel).bottom(), small.bottom());
             render_answer(app, dc, &format!("ocr-fit-{dpi}"));
+            begin(app, Action::Read, dpi);
+            let table = "Ay\tAdet 2025\tAdet 2026\tİade\tFiyat (TL)\nMart\t28\t26\t4\t12,50\nNisan\t\t27\t0\t15,25";
+            app.job = Some(ai::fixture_text(&[table]));
+            app.replies();
+            let text = field_text(app.text);
+            assert_eq!(text.replace('\r', ""), table);
+            let left = |s: &str| {
+                let index = text[..text.find(s).unwrap()].encode_utf16().count();
+                SendMessageW(app.text, EM_POSFROMCHAR, index, 0) as i16
+            };
+            assert_eq!(left("Adet 2026"), left("26\t4"), "second year at {dpi}");
+            assert_eq!(left("Adet 2026"), left("27\t0"), "blank cell at {dpi}");
+            assert_eq!(left("Fiyat"), left("15,25"), "price at {dpi}");
+            assert_eq!(SendMessageW(app.text, EM_GETLINECOUNT, 0, 0), 3);
+            render_answer(app, dc, &format!("ocr-table-{dpi}"));
         }
 
         begin(app, Action::Solve, 96);

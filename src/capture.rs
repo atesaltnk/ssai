@@ -15,6 +15,151 @@ pub struct Crop {
     pub rgb: Vec<u8>,
 }
 
+impl Crop {
+    // Keep decimal points and thin fraction bars sharp in small selections.
+    pub fn doubled(&self) -> Self {
+        let mut rgb = Vec::with_capacity(self.rgb.len() * 4);
+        for row in self.rgb.chunks_exact(self.width as usize * 3) {
+            let start = rgb.len();
+            for pixel in row.as_chunks::<3>().0 {
+                rgb.extend_from_slice(pixel);
+                rgb.extend_from_slice(pixel);
+            }
+            rgb.extend_from_within(start..);
+        }
+        Self {
+            width: self.width * 2,
+            height: self.height * 2,
+            rgb,
+        }
+    }
+}
+
+// Synthetic selections only. No desktop pixels enter the live vision tests.
+#[cfg(test)]
+fn synthetic(width: i32, height: i32, draw: impl FnOnce(&Canvas)) -> Crop {
+    let buf = unsafe {
+        let dc = GetDC(null_mut());
+        let buf = Buffer::new(dc, width, height).unwrap();
+        ReleaseDC(null_mut(), dc);
+        buf
+    };
+    let c = Canvas {
+        dc: buf.dc,
+        dpi: 96,
+    };
+    c.fill(r(0, 0, width, height), 0xffffff);
+    draw(&c);
+    Crop {
+        width: width as _,
+        height: height as _,
+        rgb: unsafe { buf.rgb().unwrap() },
+    }
+}
+
+#[cfg(test)]
+pub fn table_fixture() -> Crop {
+    synthetic(480, 166, |c| {
+        for (i, row) in [
+            ["Ay", "Adet 2025", "Adet 2026", "İade", "Fiyat (TL)"],
+            ["Mart", "28", "26", "4", "12,50"],
+            ["Nisan", "26", "28", "6", "12,50"],
+            ["Mayıs", "38", "24", "3", "15,25"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (j, text) in row.iter().enumerate() {
+                let cell = r(10 + 92 * j as i32, 8 + 24 * i as i32, 92, 24);
+                if i == 0 {
+                    c.fill(cell, 0xe8edf3);
+                }
+                c.text(cell, text, 14, i == 0, 0x161922, DT_CENTER);
+            }
+        }
+        c.text(
+            r(12, 112, 456, 24),
+            "Nisan 2026 için net gelir kaç TL'dir?",
+            15,
+            true,
+            0x161922,
+            DT_LEFT,
+        );
+        c.text(
+            r(12, 136, 456, 22),
+            "Net gelir = (Adet − İade) × Fiyat",
+            14,
+            false,
+            0x161922,
+            DT_LEFT,
+        );
+    })
+}
+
+#[cfg(test)]
+pub fn fraction_fixture() -> Crop {
+    synthetic(360, 142, |c| {
+        let ink = 0x151922;
+        c.text(
+            r(10, 6, 340, 27),
+            "Denklemi sağlayan x kaçtır?",
+            16,
+            true,
+            ink,
+            DT_LEFT,
+        );
+        for (x, num, den) in [(32, "3x − 2", "4"), (148, "x + 1", "6")] {
+            c.text(r(x, 40, 78, 24), num, 18, false, ink, DT_CENTER);
+            c.fill(r(x, 65, 78, 1), ink);
+            c.text(r(x, 67, 78, 24), den, 18, false, ink, DT_CENTER);
+        }
+        c.text(r(110, 50, 38, 30), "−", 20, false, ink, DT_CENTER);
+        c.text(r(240, 50, 90, 30), "= −3", 20, false, ink, DT_LEFT);
+        c.text(
+            r(10, 104, 340, 26),
+            "A) −2       B) −4       C) 4       D) 6",
+            16,
+            false,
+            ink,
+            DT_CENTER,
+        );
+    })
+}
+
+#[cfg(test)]
+pub fn chart_fixture() -> Crop {
+    synthetic(430, 226, |c| {
+        // The vertical axis starts at 20, so comparing bar heights alone
+        // gives the wrong percentage. The middle month is a distractor.
+        let ink = 0x171922;
+        c.text(
+            r(8, 6, 414, 30),
+            "Ocak ayından Mart ayına satış artışı yüzde kaçtır?",
+            15,
+            true,
+            ink,
+            DT_CENTER,
+        );
+        for tick in (20..=80).step_by(10) {
+            let y = 192 - (tick - 20) * 2;
+            c.fill(r(54, y, 350, 1), 0xb2b8c1);
+            c.text(
+                r(8, y - 10, 40, 20),
+                &tick.to_string(),
+                14,
+                false,
+                ink,
+                DT_RIGHT,
+            );
+        }
+        for (x, month, n) in [(88, "Ocak", 40), (198, "Şubat", 70), (308, "Mart", 60)] {
+            let h = 2 * (n - 20);
+            c.fill(r(x, 192 - h, 60, h), 0x2574af);
+            c.text(r(x, 195, 60, 22), month, 14, false, ink, DT_CENTER);
+        }
+    })
+}
+
 const ITEM_WIDTH: i32 = 116;
 const ITEM_HEIGHT: i32 = 44;
 const MENU_PAD: i32 = 6;
@@ -384,6 +529,16 @@ pub fn icon(action: Action) -> Icon {
     }
 }
 
+fn crop_dimensions(w: i32, h: i32) -> (i32, i32) {
+    // Preserve small text in wide spreadsheets and long problems within
+    // the previous 1800 × 1800 pixel budget.
+    let scale = (3200.0 / f64::from(w.max(h)))
+        .min(1800.0 / (f64::from(w) * f64::from(h)).sqrt())
+        .min(1.0);
+    let dim = |n| (f64::from(n) * scale).floor().max(1.) as i32;
+    (dim(w), dim(h))
+}
+
 unsafe fn crop_pixels(original: &Buffer, a: R) -> Option<Crop> {
     if a.w <= 0
         || a.h <= 0
@@ -394,10 +549,7 @@ unsafe fn crop_pixels(original: &Buffer, a: R) -> Option<Crop> {
     {
         return None;
     }
-    // Limit uploads and PNG encoding work while preserving text at normal sizes.
-    let factor = (1800.0 / a.w.max(a.h) as f64).min(1.0);
-    let dim = |n: i32| ((n as f64 * factor).round() as i32).max(1);
-    let (w, h) = (dim(a.w), dim(a.h));
+    let (w, h) = crop_dimensions(a.w, a.h);
     let dst = Buffer::new(original.dc, w, h)?;
     if w == a.w && h == a.h {
         if BitBlt(dst.dc, 0, 0, w, h, original.dc, a.x, a.y, SRCCOPY) == 0 {
@@ -420,6 +572,19 @@ unsafe fn crop_pixels(original: &Buffer, a: R) -> Option<Crop> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_tables_and_long_problems_keep_detail_within_the_pixel_budget() {
+        assert_eq!(crop_dimensions(2560, 900), (2560, 900));
+        assert_eq!(crop_dimensions(840, 3000), (840, 3000));
+        assert_eq!(crop_dimensions(4800, 600), (3200, 400));
+        assert_eq!(crop_dimensions(3600, 3600), (1800, 1800));
+        for (w, h) in [(3840, 2160), (1440, 2560), (16384, 1)] {
+            let (a, b) = crop_dimensions(w, h);
+            assert!(a * b <= 1800 * 1800 && a.max(b) <= 3200 && a.min(b) >= 1);
+            assert!((a * h - b * w).abs() <= w.max(h));
+        }
+    }
+
     #[test]
     fn selection_in_any_direction() {
         assert_eq!(selection((120, 30), (50, 70)), r(50, 30, 70, 40));
